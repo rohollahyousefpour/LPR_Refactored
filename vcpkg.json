@@ -12,8 +12,8 @@
       ]
     },
     "gstreamer": {
-      "description": "Build the GStreamer RTSP backend (heavy; or install GStreamer system dev packages instead)",
-      "dependencies": [ "gstreamer" ]
+      "description": "Build the GStreamer RTSP backend with the plugins a bundled install needs: rtspsrc/rtp/rtpmanager/udp (good), h264parse/h265parse + d3d11 decoders (bad), avdec_h264/h265 (libav), videoconvert/appsink (base). Heavy; or install GStreamer system dev packages instead",
+      "dependencies": [ { "name": "gstreamer", "features": [ "plugins-base", "plugins-good", "plugins-bad", "libav" ] } ]
     },
     "nats": {
       "description": "NATS messaging transport (cnats C client). Enable with -DVCPKG_MANIFEST_FEATURES=nats -DWITH_NATS=ON",

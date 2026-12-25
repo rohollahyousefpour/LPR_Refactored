@@ -445,6 +445,25 @@ if(OpenCV_FOUND)
                   "${_gst_base}/$<$<CONFIG:Debug>:debug/>tools/gstreamer/gst-plugin-scanner.exe"
                   "$<TARGET_FILE_DIR:lpr_client>")
       endif()
+      # The plugins' OWN dependencies (gstrtp/gstrtsp/gstsdp/gstvideo/gstcodecparsers/
+      # gstd3d11/..., avfilter, gio, orc) are not imports of lpr.exe, so neither applocal nor
+      # TARGET_RUNTIME_DLLS copies them; without them rtspsrc/h264parse/avdec_* fail to load
+      # on a PC with no system GStreamer. Copy them next to lpr.exe (the app dir is searched
+      # for a LoadLibrary'd plugin's dependencies).
+      file(GLOB _gst_dep_dlls
+           "${_gst_base}/bin/gst*-1.0-0.dll" "${_gst_base}/bin/av*-*.dll"
+           "${_gst_base}/bin/sw*-*.dll"      "${_gst_base}/bin/gio-2.0-0.dll"
+           "${_gst_base}/bin/gmodule-2.0-0.dll" "${_gst_base}/bin/gthread-2.0-0.dll"
+           "${_gst_base}/bin/orc-0.4-0.dll")
+      # One short copy per DLL: a single ~5000-char command line is silently dropped by NMake.
+      set(_gst_dep_cmds "")
+      foreach(_dll IN LISTS _gst_dep_dlls)
+        list(APPEND _gst_dep_cmds COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:lpr_client>")
+      endforeach()
+      if(_gst_dep_cmds)
+        add_custom_command(TARGET lpr_client POST_BUILD ${_gst_dep_cmds}
+          COMMENT "Bundling GStreamer plugin dependencies next to lpr.exe")
+      endif()
       message(STATUS "  + GStreamer plugins bundled next to lpr.exe (from ${_gst_base}/${_gst_sub})")
     else()
       message(STATUS "  * GStreamer plugins not found under ${_gst_base}; "
