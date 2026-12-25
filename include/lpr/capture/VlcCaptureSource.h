@@ -28,6 +28,8 @@ public:
     void     display(void* id);
     unsigned setupFormat(char* chroma, unsigned* w, unsigned* h, unsigned* pitches, unsigned* lines);
     void     handleEvent(const libvlc_event_t* e);
+    void     release();                   // run() thread only
+    void     updateVisibleSize();         // run() thread only
 
 private:
     std::string address_;
@@ -41,12 +43,14 @@ private:
     cv::Mat        frameBuf_;            // RV24 render target (allocated in setupFormat)
     std::mutex     frameMtx_;
     unsigned char* pixels_ = nullptr;
+    cv::Rect       visible_;             // visible part of frameBuf_ (decoders pad the height)
+    std::atomic<bool> visibleKnown_{false};
+    int            sizePolls_ = 0;       // run() thread only
 
     std::mutex              condMtx_;
     std::condition_variable cond_;
     std::atomic<int>        done_{0};       // 0 running, 1 error/eos, 2 external stop
     std::atomic<long>       lastPixel_{0};  // time of last delivered frame
-    std::mutex              stopMtx_;       // makes stop() idempotent/thread-safe
 };
 
 } // namespace lpr

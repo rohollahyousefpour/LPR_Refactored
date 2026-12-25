@@ -15,3 +15,10 @@ if(TARGET lpr_capture)
   target_link_libraries(test_dual_capture PRIVATE lpr_capture)
   add_test(NAME dual_capture COMMAND test_dual_capture)
 endif()
+
+# Start/stop stress for the GStreamer/VLC sources; skipped unless LPR_TEST_RTSP is set.
+if(TARGET lpr_capture)
+  add_executable(test_source_stop test_source_stop.cpp)
+  target_link_libraries(test_source_stop PRIVATE lpr_capture)
+  add_test(NAME source_stop COMMAND test_source_stop)
+endif()

@@ -11,6 +11,7 @@ enum class CameraKind { Video, Rtsp, Gstreamer, Pylon, PointGrey, Unknown };
 inline CameraKind parseCameraKind(const std::string& typeOfLink) {
     if (typeOfLink == "video")     return CameraKind::Video;
     if (typeOfLink == "rtsp")      return CameraKind::Rtsp;
+    if (typeOfLink == "stream")    return CameraKind::Rtsp;   // old panel name for the VLC type
     if (typeOfLink == "gstreamer") return CameraKind::Gstreamer;
     if (typeOfLink == "pylon")     return CameraKind::Pylon;
     if (typeOfLink == "grey")      return CameraKind::PointGrey;

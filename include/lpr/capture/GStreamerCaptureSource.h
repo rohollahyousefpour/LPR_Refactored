@@ -44,7 +44,8 @@ private:
     GstElement*       pipeline_ = nullptr;
     GstElement*       rtspsrc_  = nullptr;
     GstElement*       appsink_  = nullptr;
-    GMainLoop*        mainLoop_ = nullptr;
+    GMainLoop*        mainLoop_ = nullptr;   // set/cleared by run() under loopMtx_
+    std::mutex        loopMtx_;              // guards mainLoop_ + terminate_ between run() and stop()
     std::mutex        frameMtx_;
     std::atomic<bool> terminate_{false};
     std::atomic<bool> errorOccurred_{false};

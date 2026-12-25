@@ -1,4 +1,5 @@
 #include "lpr/capture/CameraSourceFactory.h"
+#include "lpr/Log.h"
 #include "lpr/capture/DualCaptureSource.h"
 #include "lpr/capture/VideoFileCaptureSource.h"   // OpenCV-only, always available
 #ifdef LPR_WITH_VLC
@@ -18,6 +19,8 @@ void CameraSourceFactory::setBaslerCreator(Creator c) { baslerCreator() = std::m
 
 std::unique_ptr<CaptureSource> CameraSourceFactory::create(const CameraSourceParams& p) {
     const CameraKind kind = parseCameraKind(p.typeOfLink);
+    if (p.typeOfLink == "stream")
+        LOGW() << "CameraSourceFactory: type_of_link 'stream' is the old name of 'rtsp' (VLC); using rtsp";
 
     // Build a bare source of the requested kind (address set by the caller).
     auto makeBare = [&]() -> std::unique_ptr<CaptureSource> {

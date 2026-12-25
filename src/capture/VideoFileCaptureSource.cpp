@@ -47,7 +47,7 @@ void VideoFileCaptureSource::run() {
         lpr::diag::cameraFault(cameraId_, address_, "INFO", "stream_connected",
             "استریمِ دوربینِ IP/RTSP برقرار شد");
     }
-    running_ = true;
+    running_ = !stopRequested_;   // a stop() during the (slow) open must still win
     // Rolling fps: count frames over a ~2s window and publish the effective rate.
     auto winStart = std::chrono::steady_clock::now();
     int  winFrames = 0;
@@ -89,7 +89,7 @@ void VideoFileCaptureSource::run() {
     cap_.release();
 }
 
-void VideoFileCaptureSource::stop() { running_ = false; }
+void VideoFileCaptureSource::stop() { stopRequested_ = true; running_ = false; }
 bool VideoFileCaptureSource::isLive() const { return running_; }
 
 bool VideoFileCaptureSource::readAppliedDiag(const std::string& /*serial*/, Diag& out) {

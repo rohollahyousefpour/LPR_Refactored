@@ -8,6 +8,7 @@ int main(){
     CHECK(lpr::parseCameraKind("video")     == CameraKind::Video);
     CHECK(lpr::parseCameraKind("rtsp")      == CameraKind::Rtsp);
     CHECK(lpr::parseCameraKind("gstreamer") == CameraKind::Gstreamer);
+    CHECK(lpr::parseCameraKind("stream") == CameraKind::Rtsp);   // old panel name
     CHECK(lpr::parseCameraKind("pylon")     == CameraKind::Pylon);
     CHECK(lpr::parseCameraKind("grey")      == CameraKind::PointGrey);
     CHECK(lpr::parseCameraKind("")          == CameraKind::Unknown);

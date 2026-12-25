@@ -88,9 +88,17 @@ bool GStreamerCaptureSource::buildPipeline() {
     if (!pipeline_) { LOGE() << "GStreamer: failed to create pipeline"; return false; }
 
     rtspsrc_ = gst_element_factory_make("rtspsrc", "source");
-    if (!rtspsrc_) { LOGE() << "GStreamer: failed to create rtspsrc"; return false; }
+    if (!rtspsrc_) {
+        LOGE() << "GStreamer: failed to create rtspsrc";
+        gst_object_unref(pipeline_); pipeline_ = nullptr;
+        return false;
+    }
 
-    g_object_set(rtspsrc_, "location", uri_.c_str(), "latency", kLatencyMs, "protocols", 4 /*TCP*/, NULL);
+    // TCP by default (UDP loses packets on busy links). An rtspu:// address (GStreamer's
+    // "RTSP over UDP" scheme) lets rtspsrc use UDP for cameras/servers that need it.
+    const bool udp = uri_.rfind("rtspu://", 0) == 0;
+    g_object_set(rtspsrc_, "location", uri_.c_str(), "latency", kLatencyMs,
+                 "protocols", udp ? 7 /*UDP|UDP_MCAST|TCP*/ : 4 /*TCP*/, NULL);
     g_signal_connect(rtspsrc_, "pad-added", G_CALLBACK(onPadAdded), this);
     gst_bin_add(GST_BIN(pipeline_), rtspsrc_);
     return true;
@@ -98,8 +106,13 @@ bool GStreamerCaptureSource::buildPipeline() {
 
 void GStreamerCaptureSource::run() {
     // Single-shot: build + run once. On error/EOS we return and let CameraWorker
-    // own reconnect (uniform with the VLC/video sources).
-    terminate_     = false;
+    // own reconnect (uniform with the VLC/video sources). CameraWorker makes a new source
+    // per session, so terminate_ is NOT reset here: a stop() that arrives before this
+    // thread gets going must still win.
+    //
+    // Ownership: only this thread creates and releases the pipeline, the bus watch, the
+    // main loop and its context. stop() (any thread) only asks the loop to quit.
+    if (terminate_) return;
     errorOccurred_ = false;
     sawFrame_      = false;
     measuredFps_   = -1.0;
@@ -118,34 +131,57 @@ void GStreamerCaptureSource::run() {
         return;
     }
 
-    mainLoop_ = g_main_loop_new(ctx, FALSE);
+    GMainLoop* loop = g_main_loop_new(ctx, FALSE);
     GstBus* bus = gst_element_get_bus(pipeline_);
     gst_bus_add_watch(bus, onBusMessage, this);
-    gst_object_unref(bus);
 
-    gst_element_set_state(pipeline_, GST_STATE_PLAYING);
-    LOGI() << "GStreamer: pipeline running for " << uri_;
-    g_main_loop_run(mainLoop_);          // blocks until error/EOS/stop quits it
+    bool stopEarly;
+    {
+        std::lock_guard<std::mutex> lk(loopMtx_);
+        stopEarly = terminate_.load();     // stop() came while the pipeline was being built
+        if (!stopEarly) mainLoop_ = loop;  // from here on stop() can reach the loop
+    }
+    if (!stopEarly) {
+        gst_element_set_state(pipeline_, GST_STATE_PLAYING);
+        LOGI() << "GStreamer: pipeline running for " << uri_;
+        g_main_loop_run(loop);             // blocks until error/EOS/stop quits it
+    }
+    {
+        std::lock_guard<std::mutex> lk(loopMtx_);
+        mainLoop_ = nullptr;               // stop() can no longer queue a quit on it
+    }
 
+    // NULL state joins the streaming threads, so no appsink/pad callback runs after this.
     gst_element_set_state(pipeline_, GST_STATE_NULL);
+    gst_bus_remove_watch(bus);
+    gst_object_unref(bus);
     gst_object_unref(pipeline_);
     pipeline_ = nullptr; rtspsrc_ = nullptr; appsink_ = nullptr;
-    g_main_loop_unref(mainLoop_); mainLoop_ = nullptr;
+    g_main_loop_unref(loop);
     g_main_context_pop_thread_default(ctx);
-    g_main_context_unref(ctx);
+    g_main_context_unref(ctx);              // also drops a quit request that never ran
 
     if (errorOccurred_ && !terminate_)
         emitError();                     // signal the worker to reconnect
 }
 
 void GStreamerCaptureSource::stop() {
+    // Only ask run() to finish; run() owns the pipeline and releases it on its own thread.
+    // (Releasing it here as well was a double unref: lpr.exe crashed in gstreamer-1.0-0.dll
+    // whenever a gstreamer camera was stopped or removed, or at shutdown.)
+    std::lock_guard<std::mutex> lk(loopMtx_);
     terminate_ = true;
-    if (mainLoop_) g_main_loop_quit(mainLoop_);
-    if (pipeline_) {
-        gst_element_set_state(pipeline_, GST_STATE_NULL);
-        gst_object_unref(pipeline_);
-        pipeline_ = nullptr;
-    }
+    if (!mainLoop_) return;                 // not running yet (run() checks terminate_) or done
+    // Quit from inside the loop's own context, so a stop() that lands just before
+    // g_main_loop_run() starts is not lost. The source holds its own loop reference.
+    GSource* quit = g_idle_source_new();
+    g_source_set_priority(quit, G_PRIORITY_HIGH);
+    g_source_set_callback(quit, [](gpointer loop) -> gboolean {
+        g_main_loop_quit(static_cast<GMainLoop*>(loop));
+        return G_SOURCE_REMOVE;
+    }, g_main_loop_ref(mainLoop_), [](gpointer loop) { g_main_loop_unref(static_cast<GMainLoop*>(loop)); });
+    g_source_attach(quit, g_main_loop_get_context(mainLoop_));
+    g_source_unref(quit);
 }
 
 bool GStreamerCaptureSource::isLive() const {

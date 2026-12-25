@@ -25,6 +25,7 @@ private:
     int                delayMs_ = 0;
     cv::VideoCapture   cap_;
     std::atomic<bool>  running_{false};
+    std::atomic<bool>  stopRequested_{false};   // set by stop(); a new source per session
     bool               loop_ = false;
     bool               isLiveUrl_ = false;      // rtsp://, http://, … (vs a local file)
     std::atomic<double> measuredFps_{-1.0};     // rolling effective read rate
