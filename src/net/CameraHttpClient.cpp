@@ -9,6 +9,7 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#include <memory>
 #elif defined(LPR_WITH_CURL)
 #include <curl/curl.h>
 #include <mutex>
@@ -48,13 +49,54 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
-CameraHttpResponse lastError() {
-    switch (GetLastError()) {
+CameraHttpResponse failedWith(DWORD code) {
+    switch (code) {
         case ERROR_WINHTTP_TIMEOUT:           return failed("timeout");
         case ERROR_WINHTTP_CANNOT_CONNECT:
         case ERROR_WINHTTP_NAME_NOT_RESOLVED: return failed("connect");
         default:                              return failed("transport");
     }
+}
+
+CameraHttpResponse lastError() { return failedWith(GetLastError()); }
+
+// WinHTTP checks its own timeouts only every 4 s or so, so the exchange runs asynchronously and
+// the caller waits for each step no longer than the deadline. WinHTTP may still use the buffers
+// for a moment after the request handle is closed: they live here, and its last callback
+// (HANDLE_CLOSING) drops the reference it holds.
+struct Exchange {
+    HANDLE      done = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // one step finished
+    DWORD       error = 0;
+    DWORD       bytes = 0;
+    std::string body;
+    char        buf[8192];
+    Exchange() = default;
+    ~Exchange() { if (done) CloseHandle(done); }
+    Exchange(const Exchange&) = delete;
+    Exchange& operator=(const Exchange&) = delete;
+};
+
+void CALLBACK onStatus(HINTERNET, DWORD_PTR context, DWORD what, LPVOID info, DWORD infoLen) {
+    auto* ref = reinterpret_cast<std::shared_ptr<Exchange>*>(context);
+    if (!ref) return;
+    Exchange& x = **ref;
+    switch (what) {
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+            delete ref;
+            return;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            x.error = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+            x.bytes = infoLen;
+            break;
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+            break;
+        default:
+            return;
+    }
+    SetEvent(x.done);
 }
 
 } // namespace
@@ -67,7 +109,8 @@ CameraHttpResponse cameraHttp(const CameraHttpRequest& req) {
     };
 
     Handle session(WinHttpOpen(L"lpr-reader", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                               WINHTTP_FLAG_ASYNC));
     if (!session.h) return lastError();
     Handle connection(WinHttpConnect(session.h, widen(req.host).c_str(), (INTERNET_PORT)req.port, 0));
     if (!connection.h) return lastError();
@@ -85,10 +128,36 @@ CameraHttpResponse cameraHttp(const CameraHttpRequest& req) {
         WinHttpSetOption(request.h, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof ignore);
     }
 
+    auto x = std::make_shared<Exchange>();
+    if (!x->done) return lastError();
+    x->body = req.body;
+    if (WinHttpSetStatusCallback(request.h, onStatus,
+                                 WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                 0) == WINHTTP_INVALID_STATUS_CALLBACK)
+        return lastError();
+    auto* ref = new std::shared_ptr<Exchange>(x);   // freed by onStatus
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(ref);
+    if (!WinHttpSetOption(request.h, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) {
+        delete ref;
+        return lastError();
+    }
+    // Waits for the step just started; false with `why` filled when it failed or time ran out.
+    CameraHttpResponse why;
+    auto finished = [&](BOOL started) {
+        if (!started) { why = lastError(); return false; }
+        const int left = remainingMs();
+        if (left <= 0 || WaitForSingleObject(x->done, (DWORD)left) != WAIT_OBJECT_0) {
+            why = failed("timeout");
+            return false;
+        }
+        if (x->error) { why = failedWith(x->error); return false; }
+        return true;
+    };
+
     const wchar_t* headers = req.post ? L"Content-Type: application/json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
     const DWORD headersLen = req.post ? (DWORD)-1L : 0;
-    const DWORD bodyLen = req.post ? (DWORD)req.body.size() : 0;
-    void* body = bodyLen ? (void*)req.body.data() : WINHTTP_NO_REQUEST_DATA;
+    const DWORD bodyLen = req.post ? (DWORD)x->body.size() : 0;
+    void* body = bodyLen ? (void*)x->body.data() : WINHTTP_NO_REQUEST_DATA;
 
     DWORD status = 0;
     // First pass gets the 401 challenge, second pass carries the Digest answer.
@@ -96,9 +165,9 @@ CameraHttpResponse cameraHttp(const CameraHttpRequest& req) {
         const int left = remainingMs();
         if (left <= 0) return failed("timeout");
         WinHttpSetTimeouts(request.h, left, std::min(left, kConnectTimeoutMs), left, left);
-        if (!WinHttpSendRequest(request.h, headers, headersLen, body, bodyLen, bodyLen, 0) ||
-            !WinHttpReceiveResponse(request.h, nullptr))
-            return lastError();
+        if (!finished(WinHttpSendRequest(request.h, headers, headersLen, body, bodyLen, bodyLen, context)) ||
+            !finished(WinHttpReceiveResponse(request.h, nullptr)))
+            return why;
 
         DWORD size = sizeof status;
         if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -116,14 +185,12 @@ CameraHttpResponse cameraHttp(const CameraHttpRequest& req) {
     }
 
     CameraHttpResponse out;
-    char buf[8192];
     for (;;) {
-        if (remainingMs() <= 0) return failed("timeout");
-        DWORD got = 0;
-        if (!WinHttpReadData(request.h, buf, sizeof buf, &got)) return lastError();
+        if (!finished(WinHttpReadData(request.h, x->buf, sizeof x->buf, nullptr))) return why;
+        const DWORD got = x->bytes;
         if (got == 0) break;
         if (out.body.size() + got > kMaxBody) return failed("too_large");
-        out.body.append(buf, got);
+        out.body.append(x->buf, got);
     }
     out.status = (int)status;
     return out;
