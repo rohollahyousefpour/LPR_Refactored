@@ -35,6 +35,12 @@ struct MotionConfig {
     // evidence image, and the mono keeps capturing (it is the synced pair's master/strobe) but no
     // longer feeds detection. Live-switchable without a reconnect. Only meaningful for a pair.
     bool     detectOnColor = false;
+    // Live sources (RTSP/GStreamer/VLC/Basler): the source callback only stores the NEWEST
+    // frame and a worker thread processes it, then waits delayMs. The delay throttles
+    // processing, never intake, so processing never falls behind real time. false = process
+    // every frame on the source thread, no delay (local video files: the source plays them at
+    // the file's frame rate, and every frame matters).
+    bool     latestFrameOnly = true;
 };
 
 class CameraWorker {
@@ -111,6 +117,10 @@ public:
 private:
     void supervise();
     void onFrame(const cv::Mat& frame, const cv::Mat& mono, long timestamp);
+    void processFrame(const cv::Mat& frame, const cv::Mat& mono, long timestamp);
+    void startProcessor();
+    void stopProcessor();
+    void processLoop();
     void onError();
     int  countChangedPixels(const cv::Mat& motion) const;
     void emitStatus(bool connected);
@@ -134,6 +144,15 @@ private:
     std::atomic<int>  framesThisSession_{0};
     std::mutex              waitMtx_;
     std::condition_variable waitCv_;
+
+    // Newest-frame slot (latestFrameOnly): filled by the source thread, drained by procThread_.
+    std::mutex              slotMtx_;
+    std::condition_variable slotCv_;
+    cv::Mat                 slotFrame_, slotMono_;
+    long                    slotTs_   = 0;
+    bool                    slotFull_ = false;
+    bool                    procStop_ = false;
+    std::thread             procThread_;
 
     // motion-detection state
     cv::Mat    curr_, next_, prev_, motion_;

@@ -106,6 +106,7 @@ void CameraWorker::supervise() {
         framesThisSession_ = 0;
         curr_.release(); next_.release(); prev_.release();
 
+        startProcessor();
         sourceThread_ = std::thread([this] {
             try { source_->run(); }
             catch (const std::exception& ex) { LOGE() << "CameraWorker[" << gate_ << "]: " << ex.what(); onError(); }
@@ -121,6 +122,7 @@ void CameraWorker::supervise() {
 
         { std::lock_guard<std::mutex> lk(sourceMtx_); if (source_) source_->stop(); }
         if (sourceThread_.joinable()) sourceThread_.join();
+        stopProcessor();
         { std::lock_guard<std::mutex> lk(sourceMtx_); source_.reset(); }
 
         if (!running_) break;
@@ -171,7 +173,72 @@ int CameraWorker::countChangedPixels(const cv::Mat& motion) const {
     return changed;
 }
 
+// Source thread. Never blocks for long: a source must keep reading at its own pace, or its
+// buffers (GStreamer queue/jitterbuffer, TCP, the OpenCV/FFmpeg reader) fill up and every
+// processed frame is older than the last (seconds behind real time after a minute).
 void CameraWorker::onFrame(const cv::Mat& frame, const cv::Mat& mono, long timestamp) {
+    if (!cfg_.latestFrameOnly) {
+        // Local video file: every frame, in order. The file source plays at the file's own frame
+        // rate and the frame queue's backpressure slows it further when detection is slower;
+        // the delay does not apply (it would only play the file in slow motion).
+        processFrame(frame, mono, timestamp);
+        return;
+    }
+    // Own copies: a source may reuse its buffer (e.g. a pylon grab buffer) after this returns.
+    cv::Mat f = frame.empty() ? cv::Mat() : frame.clone();
+    cv::Mat m = mono.empty()  ? cv::Mat() : mono.clone();
+    {
+        std::lock_guard<std::mutex> lk(slotMtx_);
+        slotFrame_ = std::move(f);   // an unprocessed older frame is simply replaced
+        slotMono_  = std::move(m);
+        slotTs_    = timestamp;
+        slotFull_  = true;
+    }
+    slotCv_.notify_one();
+}
+
+void CameraWorker::startProcessor() {
+    if (!cfg_.latestFrameOnly) return;
+    {
+        std::lock_guard<std::mutex> lk(slotMtx_);
+        procStop_ = false; slotFull_ = false;
+        slotFrame_.release(); slotMono_.release();
+    }
+    procThread_ = std::thread(&CameraWorker::processLoop, this);
+}
+
+void CameraWorker::stopProcessor() {
+    { std::lock_guard<std::mutex> lk(slotMtx_); procStop_ = true; }
+    slotCv_.notify_all();
+    if (procThread_.joinable()) procThread_.join();
+}
+
+// Takes the newest frame, processes it, then waits delayMs (the processing throttle). At a
+// stop, a frame still waiting in the slot is processed first (e.g. the last frame of a
+// session that ended right after delivering it), then the thread exits.
+void CameraWorker::processLoop() {
+    for (;;) {
+        cv::Mat f, m; long ts = 0; bool last = false;
+        {
+            std::unique_lock<std::mutex> lk(slotMtx_);
+            slotCv_.wait(lk, [this] { return slotFull_ || procStop_; });
+            if (!slotFull_) return;                 // stopping, nothing pending
+            f = std::move(slotFrame_); m = std::move(slotMono_); ts = slotTs_;
+            slotFull_ = false;
+            last = procStop_;
+        }
+        try { processFrame(f, m, ts); }
+        catch (const std::exception& ex) { LOGE() << "CameraWorker[" << gate_ << "]: frame processing: " << ex.what(); }
+        if (last) return;
+        if (cfg_.delayMs > 0) {
+            std::unique_lock<std::mutex> lk(slotMtx_);
+            if (slotCv_.wait_for(lk, std::chrono::milliseconds(cfg_.delayMs), [this] { return procStop_; }))
+                continue;                           // stopping: drain the slot, then exit
+        }
+    }
+}
+
+void CameraWorker::processFrame(const cv::Mat& frame, const cv::Mat& mono, long timestamp) {
     // Resolve the detection image vs the RGB evidence image, with graceful degradation: if one
     // stream of a mono+RGB pair is down (its Mat arrives empty), the surviving stream is used for
     // BOTH detection and evidence. Single camera (mono always empty) => same frame for both.
@@ -264,9 +331,6 @@ void CameraWorker::onFrame(const cv::Mat& frame, const cv::Mat& mono, long times
                 forward();
         }
     }
-
-    if (cfg_.delayMs > 0)
-        std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.delayMs));
 }
 
 } // namespace lpr

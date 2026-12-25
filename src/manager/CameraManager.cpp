@@ -9,10 +9,14 @@ namespace lpr {
 void CameraManager::addCamera(const CameraSourceParams& params, MotionConfig cfg) {
     CameraSourceParams p = params;
     auto factory = [p]() -> std::unique_ptr<CaptureSource> { return CameraSourceFactory::create(p); };
-    // Offline video -> backpressure the reader so NO frame is dropped (max sightings for
-    // the direction estimator). A live sensor stays drop-oldest (never stall it).
-    const bool isVideo = p.typeOfLink == "video";
-    addCamera(p.gate, std::move(factory), cfg, isVideo);
+    // Offline video FILE -> backpressure the reader so NO frame is dropped (max sightings for
+    // the direction estimator) and process every frame. Anything live - including a `video`
+    // camera pointed at an rtsp:// / http:// URL - processes only the newest frame and stays
+    // drop-oldest, so it never falls behind real time.
+    const bool isVideoFile = p.typeOfLink == "video"
+        && (p.address.find("://") == std::string::npos || p.address.compare(0, 7, "file://") == 0);
+    cfg.latestFrameOnly = !isVideoFile;
+    addCamera(p.gate, std::move(factory), cfg, isVideoFile);
 }
 
 void CameraManager::addCamera(const std::string& gate, CameraWorker::SourceFactoryFn factory, MotionConfig cfg, bool backpressure) {

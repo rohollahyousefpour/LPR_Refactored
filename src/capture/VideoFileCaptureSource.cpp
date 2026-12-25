@@ -4,6 +4,7 @@
 #include "lpr/net/ModuleDiag.h"
 
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -51,6 +52,14 @@ void VideoFileCaptureSource::run() {
     // Rolling fps: count frames over a ~2s window and publish the effective rate.
     auto winStart = std::chrono::steady_clock::now();
     int  winFrames = 0;
+    // A local file plays at its own frame rate, like a camera: never faster than real time.
+    // (A live URL is paced by the sender.) If processing is slower, the frame queue's
+    // backpressure holds the reader back and the clock restarts from there - no catch-up burst.
+    const double fileFps = isLiveUrl_ ? 0.0 : cap_.get(cv::CAP_PROP_FPS);
+    const bool   pace    = fileFps >= 1.0 && fileFps <= 240.0;
+    const auto   framePeriod = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(pace ? 1.0 / fileFps : 0.0));
+    auto nextDue = std::chrono::steady_clock::now();
     while (running_) {
         cv::Mat image;
         if (!cap_.read(image) || image.empty()) {
@@ -77,11 +86,22 @@ void VideoFileCaptureSource::run() {
             if (secs > 0) measuredFps_ = winFrames / secs;
             winStart = now; winFrames = 0;
         }
-        // No artificial inter-frame sleep: the frame sink now applies BACKPRESSURE for
-        // video (CameraManager wires pushBlocking), so the reader is paced by the
-        // detector and every frame is processed. A fixed delay here would only add
-        // latency and, with a slow detector, starve/drop nothing but waste wall-clock.
-        // (delayMs_ is retained for API compat but intentionally not used for video.)
+        if (pace) {
+            const auto now = std::chrono::steady_clock::now();
+            if (nextDue > now) {
+                // Sleep in short steps so a stop() is honoured promptly.
+                while (running_ && std::chrono::steady_clock::now() < nextDue)
+                    std::this_thread::sleep_for(std::min<std::chrono::steady_clock::duration>(
+                        nextDue - std::chrono::steady_clock::now(), std::chrono::milliseconds(50)));
+                if (!running_) break;
+                nextDue += framePeriod;
+            } else {
+                nextDue = now + framePeriod;   // behind (slow detector): no catch-up burst
+            }
+        }
+        // The frame sink applies BACKPRESSURE for a file (CameraManager wires pushBlocking),
+        // so when detection is slower than the file's frame rate the reader waits and every
+        // frame is still processed. (delayMs_ is kept for API compat; not used for video.)
         emitFrame(image, cv::Mat(), nowEpochSeconds());
     }
     running_ = false;
