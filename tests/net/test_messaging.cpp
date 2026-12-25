@@ -70,6 +70,22 @@ int main() {
     LPR_CHECK(sender2.sentCount() == 1);        // only the first got through
     LPR_CHECK(t2.count() == 1);
 
+    // ---- plate_resend_cooldown_sec = 0: the same plate again is sent (window off, live) ----
+    InMemoryTransport t3;
+    PlateSender sender3(t3, cd);                 // starts with the 60 s window
+    LPR_CHECK(sender3.cooldownMs() == 60000);
+    sender3.setCooldownMs(0);                    // what the live settings reapply does
+    LPR_CHECK(sender3.cooldownMs() == 0);
+    sender3.start();
+    sender3.send(mkPlate("AA11111", "1", 1));
+    sender3.send(mkPlate("AA11111", "1", 1));   // not suppressed any more
+    for (int i = 0; i < 200 && sender3.sentCount() < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    sender3.stop();
+    LPR_CHECK(sender3.sentCount() == 2);
+    sender3.setCooldownMs(-5);                   // negative clamps to off
+    LPR_CHECK(sender3.cooldownMs() == 0);
+
     // ---- CameraStatusNotifier: connect/disconnect messages + change-dedup ----
     InMemoryTransport tc;
     CameraStatusNotifier notifier(tc);

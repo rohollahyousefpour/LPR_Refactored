@@ -119,6 +119,7 @@ private:
     // the initial bootstrap and the LIVE re-apply so both stay in sync.
     PlateProcessorConfig        readPlateConfig();
     DirectionEstimator::Config  readDirectionConfig();
+    long                        readResendCooldownMs();
     // Apply the tuning settings to the RUNNING pipeline (plate + direction) without a
     // full rebuild, so a settings save takes effect immediately. Structural settings
     // (models, camera addresses, queue size) still require a restart.

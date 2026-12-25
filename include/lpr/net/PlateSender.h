@@ -37,7 +37,7 @@ public:
         int         plateJpegQuality = 60;  // plate crop
         bool        includeFullImage  = true;
         bool        includePlateImage = true;
-        long        cooldownMs    = 60000;  // suppress same gate:plate within this window
+        long        cooldownMs    = 60000;  // suppress same gate:plate within this window (0 = off)
         ImageEncoding imageEncoding = ImageEncoding::ByteArray;
         // Optional structural validity test reported as plate.is_valid (e.g. checkPlate8).
         std::function<bool(const std::string&)> validator;
@@ -63,6 +63,12 @@ public:
 
     std::uint64_t sentCount() const { return sent_; }
 
+    // Live-tunable: the same-gate/same-plate suppression window (setting
+    // `plate_resend_cooldown_sec`). 0 disables it. Corrections of a pass already
+    // sent (forceSend) are never suppressed.
+    void setCooldownMs(long ms) { cooldownMs_.store(ms < 0 ? 0 : ms); }
+    long cooldownMs() const { return cooldownMs_.load(); }
+
 private:
     void run();
     bool cooldownPasses(const std::string& gate, const std::string& plate, long nowMs);
@@ -74,6 +80,7 @@ private:
     std::thread                 thread_;
     std::atomic<bool>           running_{false};
     std::atomic<std::uint64_t>  sent_{0};
+    std::atomic<long>           cooldownMs_{60000};
 
     std::mutex                              cooldownMtx_;
     std::unordered_map<std::string, long>   lastSent_;   // "gate:plate" -> ms

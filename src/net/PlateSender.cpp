@@ -48,7 +48,7 @@ bool isIranianStructure(const std::string& t) {
 
 PlateSender::PlateSender(IMessageTransport& transport, Config cfg)
     : transport_(transport), cfg_(std::move(cfg)),
-      queue_(std::make_shared<PlateQueue>(0)) {}   // unbounded: never drop a plate (as Send_Que_Data)
+      queue_(std::make_shared<PlateQueue>(0)), cooldownMs_(cfg_.cooldownMs) {}   // unbounded: never drop a plate (as Send_Que_Data)
 
 PlateSender::~PlateSender() { stop(); }
 
@@ -73,7 +73,8 @@ std::function<void(PlateItem&&)> PlateSender::asSink() {
 }
 
 bool PlateSender::cooldownPasses(const std::string& gate, const std::string& plate, long now) {
-    if (cfg_.cooldownMs <= 0) return true;
+    const long cooldown = cooldownMs_.load();
+    if (cooldown <= 0) return true;
     std::lock_guard<std::mutex> lk(cooldownMtx_);
     // prune entries older than 5 minutes
     for (auto it = lastSent_.begin(); it != lastSent_.end();) {
@@ -81,7 +82,7 @@ bool PlateSender::cooldownPasses(const std::string& gate, const std::string& pla
     }
     const std::string key = gate + ":" + plate;
     auto it = lastSent_.find(key);
-    if (it != lastSent_.end() && now - it->second < cfg_.cooldownMs) return false;
+    if (it != lastSent_.end() && now - it->second < cooldown) return false;
     lastSent_[key] = now;
     return true;
 }

@@ -607,6 +607,14 @@ PlateProcessorConfig Application::readPlateConfig() {
     return pp;
 }
 
+// Same gate + same plate seen again as a NEW pass within this window is not sent again
+// (`plate_resend_cooldown_sec`, default 60 s, 0 = off). Corrections of a pass already
+// sent always go through.
+long Application::readResendCooldownMs() {
+    const int sec = SettingsManager::instance().getLpr<int>("plate_resend_cooldown_sec").value_or(60);
+    return static_cast<long>(std::max(0, sec)) * 1000L;
+}
+
 DirectionEstimator::Config Application::readDirectionConfig() {
     auto& sm = SettingsManager::instance();
     DirectionEstimator::Config d;
@@ -628,7 +636,9 @@ DirectionEstimator::Config Application::readDirectionConfig() {
     // real exits are common. A one-directional road raises these (via settings) to ~1.3 / ~5.
     d.recedingBias         = std::max(1.0, (double)sm.getLpr<float>("direction_receding_bias").value_or(1.0f));
     d.recedingMinSightings = std::max(0, sm.getLpr<int>("direction_receding_min_sightings").value_or(0));
-    d.announceHoldSightings= std::max(0, sm.getLpr<int>("direction_announce_hold").value_or(3));
+    // 0 (default) = announce a pass on its FIRST frame; its direction then follows as a
+    // correction (same passId) once it settles. >0 holds the first announce that many reads.
+    d.announceHoldSightings= std::max(0, sm.getLpr<int>("direction_announce_hold").value_or(0));
     return d;
 }
 
@@ -639,6 +649,7 @@ DirectionEstimator::Config Application::readDirectionConfig() {
 void Application::reapplyLiveSettings() {
     if (processor_) processor_->setConfig(readPlateConfig());
     if (worker_)    worker_->setDirectionConfig(readDirectionConfig());
+    if (sender_)    sender_->setCooldownMs(readResendCooldownMs());
     if (cameras_) {
         // Live add/remove FIRST: a camera the operator deactivated is gone from the
         // pushed set and gets stopped; a reactivated one is built + started. Then
@@ -653,7 +664,8 @@ void Application::reapplyLiveSettings() {
            << " growth=" << sm.getLpr<float>("direction_min_growth").value_or(1.15f)
            << " recedingBias=" << sm.getLpr<float>("direction_receding_bias").value_or(1.0f)
            << " recedingMinSight=" << sm.getLpr<int>("direction_receding_min_sightings").value_or(0)
-           << " announceHold=" << sm.getLpr<int>("direction_announce_hold").value_or(3)
+           << " announceHold=" << sm.getLpr<int>("direction_announce_hold").value_or(0)
+           << " resendCooldownMs=" << readResendCooldownMs()
            << ") + camera motion-gate + hardware exposure/GigE/AOI/trigger (reconnect where changed)."
            << " Only models, camera address/link-type and queue geometry still need a restart.";
 }
@@ -749,6 +761,8 @@ void Application::bootstrapFromJson(const json& settingsBody) {
     }
     media_     = std::make_unique<MediaSender>(*transport_, mcfg);
     sender_    = std::make_unique<PlateSender>(*transport_);
+    sender_->setCooldownMs(readResendCooldownMs());
+    LOGI() << "Application: same-plate resend window=" << sender_->cooldownMs() << "ms (plate_resend_cooldown_sec, 0 = off)";
     notifier_  = std::make_unique<CameraStatusNotifier>(*transport_);
     router_    = std::make_unique<CommandRouter>(*recording_, *live_);
 
