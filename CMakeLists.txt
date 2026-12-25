@@ -472,6 +472,46 @@ if(OpenCV_FOUND)
     endif()
   endif()
 
+  # ---- Windows: bundle the libVLC runtime next to lpr.exe so the `rtsp` camera type works
+  #      on a PC with no VLC installed. libvlc.dll finds its modules in <its dir>\plugins.
+  #      Only the modules the VlcCaptureSource path needs are copied (RTSP via live555,
+  #      H.264/H.265 via avcodec, raw frames via vmem); all of them are LGPL-2.1+ (checked
+  #      against each module's embedded license). The runtime dir defaults to the SDK's parent
+  #      (the official vlc-3.0.x-win64 layout: <dir>\sdk\include, <dir>\libvlc.dll, <dir>\plugins).
+  if(WIN32 AND LIBVLC_FOUND)
+    get_filename_component(_vlc_default_rt "${LIBVLC_INCLUDE_DIR}/../.." ABSOLUTE)
+    set(LPR_VLC_RUNTIME_DIR "${_vlc_default_rt}" CACHE PATH "VLC runtime dir (libvlc.dll, libvlccore.dll, plugins)")
+    set(LPR_VLC_PLUGINS
+        access/liblive555_plugin.dll access/libfilesystem_plugin.dll
+        codec/libavcodec_plugin.dll
+        packetizer/libpacketizer_h264_plugin.dll packetizer/libpacketizer_hevc_plugin.dll
+        packetizer/libpacketizer_mpeg4video_plugin.dll packetizer/libpacketizer_copy_plugin.dll
+        demux/libes_plugin.dll demux/libmp4_plugin.dll demux/libts_plugin.dll
+        video_output/libvmem_plugin.dll
+        video_chroma/libswscale_plugin.dll video_chroma/libchain_plugin.dll
+        video_chroma/libi420_rgb_plugin.dll video_chroma/libi420_yuy2_plugin.dll
+        video_chroma/libi422_i420_plugin.dll video_chroma/libyuy2_i420_plugin.dll
+        logger/libconsole_logger_plugin.dll
+        CACHE STRING "libVLC modules bundled next to lpr.exe (relative to <runtime>/plugins)")
+    if(EXISTS "${LPR_VLC_RUNTIME_DIR}/libvlc.dll")
+      set(_vlc_cmds
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LPR_VLC_RUNTIME_DIR}/libvlc.dll" "$<TARGET_FILE_DIR:lpr_client>"
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LPR_VLC_RUNTIME_DIR}/libvlccore.dll" "$<TARGET_FILE_DIR:lpr_client>")
+      foreach(_p IN LISTS LPR_VLC_PLUGINS)
+        get_filename_component(_pd "${_p}" DIRECTORY)
+        list(APPEND _vlc_cmds
+             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:lpr_client>/plugins/${_pd}"
+             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LPR_VLC_RUNTIME_DIR}/plugins/${_p}"
+                     "$<TARGET_FILE_DIR:lpr_client>/plugins/${_pd}")
+      endforeach()
+      add_custom_command(TARGET lpr_client POST_BUILD ${_vlc_cmds}
+        COMMENT "Bundling libVLC + its RTSP/H.264 modules next to lpr.exe")
+      message(STATUS "  + libVLC runtime bundled next to lpr.exe (from ${LPR_VLC_RUNTIME_DIR})")
+    else()
+      message(STATUS "  * libVLC runtime not found at ${LPR_VLC_RUNTIME_DIR}; set LPR_VLC_RUNTIME_DIR")
+    endif()
+  endif()
+
   # ---- Windows: copy ALL dependent DLLs next to lpr.exe so it runs from the build
   #      folder without hunting for DLLs. $<TARGET_RUNTIME_DLLS> resolves the DLLs of
   #      every imported target the exe links (OpenCV, ONNX Runtime, NATS, OpenVINO core,

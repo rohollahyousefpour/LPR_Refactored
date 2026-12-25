@@ -21,10 +21,22 @@ bool OpenVinoModel::load(const std::string& modelPath, const std::string& device
             model = ppp.build();
         }
 
-        compiled_ = core_.compile_model(model, device.empty() ? "CPU" : device);
+        std::string used = device.empty() ? "CPU" : device;
+        try {
+            compiled_ = core_.compile_model(model, used);
+        } catch (const std::exception& e) {
+            // A GPU/NPU device needs its plugin's runtime (e.g. OpenCL.dll from a GPU driver);
+            // on a PC without it the plugin fails to load here. Fall back to CPU so plates are
+            // still read instead of running with no model.
+            if (used == "CPU") throw;
+            LOGW() << "OpenVinoModel: device '" << used << "' unavailable for '" << modelPath
+                   << "' (" << e.what() << "); falling back to CPU";
+            used = "CPU";
+            compiled_ = core_.compile_model(model, used);
+        }
         request_  = compiled_.create_infer_request();
         ready_    = true;
-        LOGI() << "OpenVinoModel: loaded '" << modelPath << "' on " << device
+        LOGI() << "OpenVinoModel: loaded '" << modelPath << "' on " << used
                << " (" << compiled_.outputs().size() << " outputs, "
                << (fmt_ == InputFormat::NhwcU8 ? "NHWC/u8" : "NCHW/f32") << ")";
         return true;
