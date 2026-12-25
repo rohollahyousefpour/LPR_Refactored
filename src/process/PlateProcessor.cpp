@@ -24,22 +24,27 @@ bool checkPlate8(const std::string& s) {
 
 PlateProcessor::PlateProcessor(PlateProcessorConfig cfg) : cfg_(std::move(cfg)) {}
 
-// Same plate despite OCR noise: identical length, every DIFFERING position is a
-// digit↔digit substitution (so the LETTER slot must match exactly), and no more
-// than maxDiffs positions differ. Rescues digit misreads like 22b21957 vs
-// 32b31957 that a Jaro threshold splits, while a different letter or a clearly
-// different number (>maxDiffs, or a letter/structure change) is NOT merged.
-static bool plateSimilar(const std::string& a, const std::string& b, int maxDiffs) {
-    if (maxDiffs <= 0 || a.empty() || a.size() != b.size()) return false;
-    int diffs = 0;
+bool samePlateDespiteOcrNoise(const std::string& a, const std::string& b, int maxDigitDiffs) {
+    if (maxDigitDiffs <= 0 || a.empty() || a.size() != b.size()) return false;
+    int digitDiffs = 0, otherDiffs = 0;
+    bool tailSame = true;                       // the last five digits, the plate's long number
     for (std::size_t i = 0; i < a.size(); ++i) {
         if (a[i] == b[i]) continue;
         const bool aDigit = std::isdigit(static_cast<unsigned char>(a[i])) != 0;
         const bool bDigit = std::isdigit(static_cast<unsigned char>(b[i])) != 0;
-        if (!aDigit || !bDigit) return false;   // a letter/structure mismatch -> different plate
-        if (++diffs > maxDiffs) return false;
+        if (aDigit && bDigit) ++digitDiffs; else ++otherDiffs;
+        if (i + 5 >= a.size()) tailSame = false;
     }
-    return diffs > 0 && diffs <= maxDiffs;
+    if (otherDiffs == 0) return digitDiffs <= maxDigitDiffs;
+    // A misread LETTER alone is not enough (two cars can differ only there); it needs the
+    // whole five-digit tail to agree on a full plate.
+    return checkPlate8(a) && checkPlate8(b) && tailSame && digitDiffs <= 1;
+}
+
+// How much a SINGLE read is worth against another one. Confidence dominates (a 0.90 read is
+// a much weaker claim than a 0.99 one) and size separates reads of similar confidence.
+static double clarity(double confidence, double size) {
+    return confidence * confidence * confidence * confidence * size;
 }
 
 std::string PlateProcessor::weightedConsensus(const std::vector<std::pair<std::string, double>>& reads) {
@@ -55,7 +60,7 @@ std::string PlateProcessor::weightedConsensus(const std::vector<std::pair<std::s
     return best;
 }
 
-std::string PlateProcessor::resolveKey(const PlateResult& p, long nowMs) {
+std::string PlateProcessor::resolveKey(const PlateResult& p, long long nowMs) {
     if (p.trackId >= 0) return "t:" + std::to_string(p.trackId);
 
     // Untracked plates: assign to the best-matching existing cluster for this gate, but ONLY if
@@ -74,14 +79,14 @@ std::string PlateProcessor::resolveKey(const PlateResult& p, long nowMs) {
         // Join a cluster on EITHER the Jaro threshold OR the plate-structure rule
         // (a couple of digit misreads of the same plate); pick the closest such one.
         const bool qualifies = s >= cfg_.similarityThreshold ||
-                               plateSimilar(p.text, kv.second.consensus, cfg_.maxPlateCharDiffs);
+                               samePlateDespiteOcrNoise(p.text, kv.second.consensus, cfg_.maxPlateCharDiffs);
         if (qualifies && s > bestSim) { bestSim = s; bestKey = kv.first; }
     }
     if (!bestKey.empty()) return bestKey;
     return prefix + std::to_string(untrackedCounter_++);
 }
 
-void PlateProcessor::evictStale(long nowMs) {
+void PlateProcessor::evictStale(long long nowMs) {
     if (cfg_.trackTtlMs <= 0 || nowMs <= 0) return;
     for (auto it = tracks_.begin(); it != tracks_.end();) {
         if (it->second.lastUpdateMs > 0 && nowMs - it->second.lastUpdateMs > cfg_.trackTtlMs)
@@ -91,12 +96,15 @@ void PlateProcessor::evictStale(long nowMs) {
     }
 }
 
-std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
-    if (plate.text.empty()) return std::nullopt;
-    if (plate.confidence < cfg_.minConfidence) return std::nullopt;
-    if (cfg_.validator && !cfg_.validator(plate.text)) return std::nullopt;  // invalid format
+bool PlateProcessor::accepts(const PlateResult& plate) const {
+    return !plate.text.empty() && plate.confidence >= cfg_.minConfidence &&
+           (!cfg_.validator || cfg_.validator(plate.text));
+}
 
-    const long nowMs = plate.timestamp;
+std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
+    if (!accepts(plate)) return std::nullopt;   // empty / too weak / invalid format
+
+    const long long nowMs = plate.timestamp;
     evictStale(nowMs);
 
     const std::string key = resolveKey(plate, nowMs);
@@ -111,7 +119,7 @@ std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
     // and dropped every plate in vehicle mode.
     if (!tracked && !tr.reads.empty() &&
         jaroWinklerDistance(plate.text, tr.consensus) < cfg_.similarityThreshold &&
-        !plateSimilar(plate.text, tr.consensus, cfg_.maxPlateCharDiffs))
+        !samePlateDespiteOcrNoise(plate.text, tr.consensus, cfg_.maxPlateCharDiffs))
         return std::nullopt;
 
     // Weight each read by confidence × plate SIZE: the largest (closest) plate has the
@@ -123,6 +131,9 @@ std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
     // Keep the LARGEST-plate sample as `best` — its crop (highest resolution) is what
     // gets stored/sent, and it is the text fallback when the vote is empty.
     if (tr.reads.size() == 1 || sz > tr.bestSize) { tr.best = plate; tr.bestSize = sz; }
+    if (const double c = clarity(plate.confidence, sz); c > tr.clearest) {
+        tr.clearest = c; tr.clearestText = plate.text;
+    }
     // Track the largest crop for THIS read's text, so the emitted image can be taken from
     // the winning text's own best frame (see the emit below) — text and image stay aligned.
     {
@@ -151,14 +162,14 @@ std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
     // Already sent and the vote hasn't changed -> nothing new to send. When the consensus
     // DOES change (a later frame shifts the vote), re-emit so the backend UPDATES the row —
     // now for untracked passes too, correlated by the stable passId set below.
-    // Choose the text to SEND. Below minConsensusVotes, trust the BEST (largest,
-    // highest-resolution) single read instead of the summed-weight consensus: with
-    // only 1-2 frames a transient misread can tie/beat the true plate on weight and
-    // be sent first, so we lean on the clearest crop until the vote is deep enough.
+    // Choose the text to SEND. Below minConsensusVotes, trust the CLEAREST
+    // single read (confidence first, then size) instead of the summed-weight consensus:
+    // with only 1-2 frames a transient misread can tie/beat the true plate on weight. Size
+    // alone must not decide it: a slightly larger 0.90 misread replaced a 0.99997 read.
     // From minConsensusVotes on, the weighted consensus (an agreeing majority) wins.
     const std::string chosen =
-        (static_cast<int>(tr.reads.size()) < cfg_.minConsensusVotes && !tr.best.text.empty())
-            ? tr.best.text
+        (static_cast<int>(tr.reads.size()) < cfg_.minConsensusVotes && !tr.clearestText.empty())
+            ? tr.clearestText
             : (tr.consensus.empty() ? tr.best.text : tr.consensus);
 
     // Already sent this exact text and nothing changed -> nothing to send. When the

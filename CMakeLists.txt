@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(lpr LANGUAGES CXX VERSION 1.0.3)
+project(lpr LANGUAGES CXX VERSION 1.0.4)
 
 # Guard against an accidental 32-bit (x86) toolchain. The dependencies (OpenCV,
 # GStreamer, OpenVINO, TensorRT, ONNX Runtime) are all 64-bit, so an x86 build

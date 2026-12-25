@@ -28,6 +28,11 @@ namespace lpr {
 using PlateValidator = std::function<bool(const std::string&)>;
 bool checkPlate8(const std::string& s);
 
+// Same plate despite OCR noise? Same length, and either at most `maxDigitDiffs` digit
+// misreads with the letter intact (22b21957 / 32b31957), or the same last five digits with
+// the letter and at most one leading digit misread (43m55372 / 33h55372).
+bool samePlateDespiteOcrNoise(const std::string& a, const std::string& b, int maxDigitDiffs);
+
 struct PlateProcessorConfig {
     PlateValidator validator = &checkPlate8;  // set to nullptr to accept any non-empty text
     double similarityThreshold = 0.90;        // Jaro-Winkler clustering (AlprPlate used 0.9)
@@ -44,9 +49,9 @@ struct PlateProcessorConfig {
     // clearly different number. 0 disables the rule (Jaro-only clustering).
     int    maxPlateCharDiffs   = 2;
 
-    // Below this many reads, a pass EMITS its best (largest, highest-resolution)
-    // single read rather than the summed-weight consensus — so a transient 2-frame
-    // misread can't briefly override a clear high-confidence read and be sent first.
+    // Below this many reads, a pass EMITS its best single read (confidence first, then
+    // size) rather than the summed-weight consensus — so a transient 2-frame misread
+    // can't briefly override a clear high-confidence read and be sent first.
     // Once the vote reaches this many frames, the weighted consensus is trusted.
     int    minConsensusVotes   = 3;
     // Optional: publish a diagnostic JSON (to messages.module_diag) when the
@@ -68,6 +73,10 @@ public:
 
     // Adapter for DetectionWorker::setPlateProcessor.
     std::function<std::optional<PlateResult>(PlateResult&&)> asProcessor();
+
+    // Would process() count this read at all (non-empty, confident enough, valid format)?
+    // DetectionWorker uses it to keep partial/garbage reads out of the direction decision.
+    bool accepts(const PlateResult& plate) const;
 
     std::size_t trackedCount() const { return tracks_.size(); }
     void clear() { tracks_.clear(); untrackedCounter_ = 0; }
@@ -94,9 +103,11 @@ private:
         std::string consensus;
         std::string lastSent;
         bool        sent = false;
-        long        lastUpdateMs = 0;
+        long long   lastUpdateMs = 0;
         PlateResult best;            // LARGEST (closest) plate sample — text fallback
         double      bestSize = 0.0;  // area of `best`'s plate box, for the largest-plate pick
+        std::string clearestText;    // text of the clearest single read (see clarity())
+        double      clearest = -1.0;
         // Largest-crop sample PER distinct read text, so the emitted row's image is the
         // best frame of the text the VOTE actually chose (not merely the biggest crop,
         // whose OCR may disagree with the consensus) — keeps plate_number and image aligned.
@@ -108,8 +119,8 @@ private:
                                      // the vote updates the passage instead of duplicating it.
     };
 
-    std::string resolveKey(const PlateResult& p, long nowMs);
-    void        evictStale(long nowMs);
+    std::string resolveKey(const PlateResult& p, long long nowMs);
+    void        evictStale(long long nowMs);
     static std::string weightedConsensus(const std::vector<std::pair<std::string, double>>& reads);
 
     PlateProcessorConfig cfg_;

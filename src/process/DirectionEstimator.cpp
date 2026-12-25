@@ -42,7 +42,7 @@ bool DirectionEstimator::isLocked(const std::string& key) const {
     return it != tracks_.end() && it->second.locked;
 }
 
-int DirectionEstimator::update(const std::string& key, double sizePx, double yCenterPx, long tsMs) {
+int DirectionEstimator::update(const std::string& key, double sizePx, double yCenterPx, long long tsMs) {
     Track& t = tracks_[key];
 
     // Start a fresh pass if the plate has been gone a while, or a FINALIZED decision's
@@ -51,12 +51,15 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
     // AND be well beyond the recent inter-sighting interval — so a genuinely SLOW
     // detection cadence (interval > trackGapMs) does NOT reset the track on every frame
     // (which would leave it stuck at «unknown» forever). The cooldown reset is separate.
+    // BOTH conditions are required: cameras that deliver a whole GOP at once give two
+    // sightings some 300 ms apart and then nothing for ~2 s, and judging that pause against
+    // the short interval alone restarted the pass on every burst, before minSightings.
     bool reset = false;
     if (t.lastTs != 0) {
-        const long gap = tsMs - t.lastTs;
-        const long hardGap = 4 * (long)cfg_.trackGapMs;   // beyond ANY cadence -> new pass
+        const long long gap = tsMs - t.lastTs;
+        const long long hardGap = 4LL * cfg_.trackGapMs;   // beyond ANY cadence -> new pass
         if (gap > hardGap) reset = true;
-        else if (t.lastInterval > 0 && gap > 3 * t.lastInterval) reset = true;
+        else if (gap > cfg_.trackGapMs && t.lastInterval > 0 && gap > 3 * t.lastInterval) reset = true;
         else t.lastInterval = gap;   // first gap (or in-cadence) -> learn it, don't reset
     }
     if (!reset && t.locked && tsMs - t.decidedTs > cfg_.cooldownMs) reset = true;

@@ -1,8 +1,9 @@
 #include "lpr/manager/DetectionWorker.h"
 #include "lpr/detect/IPlateRecognizer.h"
 
+#include "../lpr_check.hpp"
+
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -53,14 +54,14 @@ int main() {
               << " emitted=" << worker.platesEmitted()
               << " queued="  << plates->size() << "\n";
 
-    assert(worker.framesProcessed() == 5);   // all 5 consumed (incl. empty + skip)
-    assert(framesSeen.load()        == 4);   // observers run on the 4 non-empty frames
-    assert(worker.platesEmitted()   == 3);   // empty -> none, skip -> dropped by processor
-    assert(plates->size()           == 3);
+    LPR_CHECK(worker.framesProcessed() == 5);   // all 5 consumed (incl. empty + skip)
+    LPR_CHECK(framesSeen.load()        == 4);   // observers run on the 4 non-empty frames
+    LPR_CHECK(worker.platesEmitted()   == 1);   // one car, one announce; skip -> dropped by processor
+    LPR_CHECK(plates->size()           == 1);
 
-    auto first = plates->pop();
-    assert(first && first->plate.text == "OK-1" && first->gate == "1");   // processor rewrote text
+    auto first = plates->popFor(std::chrono::milliseconds(0));
+    LPR_CHECK(first && first->plate.text == "OK-1" && first->gate == "1");   // processor rewrote text
 
-    std::cout << "detection_worker: OK\n";
-    return 0;
+    if (LPR_TEST_RESULT() == 0) std::cout << "detection_worker: OK\n";
+    return LPR_TEST_RESULT();
 }

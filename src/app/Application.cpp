@@ -614,7 +614,12 @@ PlateProcessorConfig Application::readPlateConfig() {
     PlateProcessorConfig pp;   // capture-all defaults
     pp.similarityThreshold = static_cast<double>(sm.getLpr<float>("plate_similarity").value_or(static_cast<float>(pp.similarityThreshold)));
     pp.minConfidence       = sm.getLpr<float>("ocr_prob").value_or(pp.minConfidence);
-    pp.passGapMs           = sm.getLpr<int>("plate_pass_gap_ms").value_or(static_cast<int>(pp.passGapMs));
+    // Never shorter than the direction estimator's hard gap (4 x direction gap): splitting
+    // the vote earlier would let a later misread of the same car start over and win.
+    // trackTtlMs must outlive the gap for the same reason.
+    pp.passGapMs           = std::max({ (long)sm.getLpr<int>("plate_pass_gap_ms").value_or(static_cast<int>(pp.passGapMs)),
+                                        4L * readDirectionConfig().trackGapMs });
+    pp.trackTtlMs          = std::max(pp.trackTtlMs, pp.passGapMs);
     pp.maxPlateCharDiffs   = sm.getLpr<int>("plate_max_char_diffs").value_or(pp.maxPlateCharDiffs);
     // «min_votes» drives the consensus gate: below this many reads a pass emits its best
     // single (largest/clearest) frame; from here on the weighted vote decides the text.
@@ -665,7 +670,10 @@ DirectionEstimator::Config Application::readDirectionConfig() {
 // geometry still need a full restart.
 void Application::reapplyLiveSettings() {
     if (processor_) processor_->setConfig(readPlateConfig());
-    if (worker_)    worker_->setDirectionConfig(readDirectionConfig());
+    if (worker_) {
+        worker_->setDirectionConfig(readDirectionConfig());
+        worker_->setPassWindows(readPlateConfig().passGapMs, readResendCooldownMs());
+    }
     if (sender_)    sender_->setCooldownMs(readResendCooldownMs());
     if (cameras_) {
         // Live add/remove FIRST: a camera the operator deactivated is gone from the
@@ -826,10 +834,12 @@ void Application::bootstrapFromJson(const json& settingsBody) {
         // (so the backend merges early + correction); a clearly different plate starts
         // a new pass. Reuses the OCR consensus threshold, floored a little lower.
         dwcfg.passPlateSimilarity      = std::min(0.95, (double)sm.getLpr<float>("plate_similarity").value_or(0.90f) - 0.05);
-        // Keep the DetectionWorker's pass-gap IN SYNC with the estimator's track gap, so a
-        // quiet gap resets BOTH the passId state and the direction track together (otherwise
-        // one restarts while the other keeps stale state -> merged/flipped passages).
-        dwcfg.passGapMs                = dwcfg.direction.trackGapMs;
+        dwcfg.variantWindowMs          = readPlateConfig().passGapMs;
+        dwcfg.passPlateDigitDiffs      = sm.getLpr<int>("plate_max_char_diffs").value_or(dwcfg.passPlateDigitDiffs);
+        // The sender drops a repeat of the same plate inside this window, so a repeat must
+        // stay the same pass; as a new pass its direction correction would add a second row.
+        dwcfg.samePlateWindowMs        = readResendCooldownMs();
+        dwcfg.trustedRead              = [this](const PlateResult& p) { return processor_->accepts(p); };
         dwcfg.approachingIsEnter = [](const std::string& gate) -> bool {
             try {
                 return SettingsManager::instance()

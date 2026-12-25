@@ -9,7 +9,8 @@ struct PlateResult {
     float           confidence = 0.f;
     cv::RotatedRect box;             // location in the source frame
     cv::Mat         plateImage;      // cropped plate
-    long            timestamp = 0;
+    long long       timestamp = 0;   // DetectionWorker sets a monotonic MILLISECOND clock before
+                                     // the plate processor sees it (capture time is in seconds)
     std::string     gate;
     int             trackId = -1;    // vehicle track id (when produced via tracking), else -1
     cv::Rect        vehicleBox;      // owning vehicle box in the source frame (if any)

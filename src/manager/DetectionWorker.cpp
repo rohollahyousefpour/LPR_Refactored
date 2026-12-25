@@ -4,10 +4,12 @@
 #include "lpr/util/Time.h"
 #include "lpr/util/Uuid.h"
 #include "lpr/util/JaroWinkler.h"
+#include "lpr/process/PlateProcessor.h"
 
 #include <nlohmann/json.hpp>
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -58,62 +60,118 @@ void DetectionWorker::run() {
            << ", plates=" << platesEmitted_ << ")";
 }
 
-long DetectionWorker::nowSteadyMs() {
-    return (long)std::chrono::duration_cast<std::chrono::milliseconds>(
+long long DetectionWorker::nowSteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool DetectionWorker::trusted(const PlateResult& p) const {
+    return !p.text.empty() && (!cfg_.trustedRead || cfg_.trustedRead(p));
 }
 
 // PHYSICAL size-trend only (no per-camera polarity): 0 unknown, 1 approaching
 // (plate growing), 2 receding (shrinking). The backend maps this to entry/exit.
-int DetectionWorker::physicalDirection(const std::string& gate, const std::string& /*text*/) {
-    const int trend = dir_.current(gate);   // gate-keyed: accumulates all of the pass's movement
+int DetectionWorker::physicalDirection(const Pass& pass) const {
+    const int trend = dir_.current(pass.passId);
     if (trend == DirectionEstimator::Approaching) return 1;
     if (trend == DirectionEstimator::Receding)   return 2;
     return 0;
 }
 
-// A stable per-pass UUID for "the same vehicle across a few consecutive frames",
-// keyed by GATE (not gate+text) so OCR flicker between the early announce and the
-// settled correction keeps ONE id — otherwise a changed reading would mint a new
-// passId and the backend would insert a duplicate instead of correcting in place.
-// A new pass starts on a quiet gap OR when a clearly different plate appears (so
-// two distinct vehicles are never merged). No vehicle-tracking model is needed.
-std::string DetectionWorker::passIdFor(const std::string& gate, const std::string& text, long nowMs) {
-    // Prune passes not seen for over 5 minutes so the map can't grow unbounded.
-    for (auto it = passes_.begin(); it != passes_.end();) {
-        if (nowMs - it->second.lastSeenMs > 5L * 60 * 1000) it = passes_.erase(it); else ++it;
+// The pass a trusted read belongs to, created when it is a new vehicle. An OCR variant joins
+// the most similar pass seen recently; after that only the exact same plate does, and only
+// within the window in which the sender would drop it as a repeat. Joining matters: a second
+// passId for one car makes the backend store a second row.
+DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs) {
+    const long long variantGap = cfg_.variantWindowMs;
+    const long long exactGap   = std::max<long long>(variantGap, cfg_.samePlateWindowMs);
+    std::list<Pass>& passes = passes_[gate];
+    for (auto it = passes.begin(); it != passes.end();) {
+        if (nowMs - it->lastSeenMs > exactGap) {
+            if (it->pendingEarly) releasePending(*it, physicalDirection(*it));
+            dir_.forget(it->passId);
+            it = passes.erase(it);
+        } else ++it;
     }
-    PassState& st = passes_[gate];
-    // Cadence-aware gap: a real "vehicle left" gap must exceed passGapMs AND be well
-    // beyond the recent inter-sighting interval, so a SLOW detection cadence (interval
-    // > passGapMs) doesn't mint a new passId every frame — which would stop the backend
-    // from merging the early event with its correction.
-    bool fresh = st.passId.empty();
-    if (!fresh) {
-        const long gap = nowMs - st.lastSeenMs;
-        const long hardGap = 4 * cfg_.passGapMs;          // beyond ANY cadence -> new pass
-        if (gap > hardGap) fresh = true;
-        else if (st.lastInterval > 0 && gap > 3 * st.lastInterval) fresh = true;
-        else st.lastInterval = gap;   // first gap (or in-cadence) -> learn it, don't reset
+
+    Pass* match = nullptr;
+    double bestSim = -1.0;
+    for (Pass& q : passes) {
+        double sim = -1.0;
+        if (p.text == q.text || p.text == q.lastSentText) sim = 2.0;
+        else if (nowMs - q.lastSeenMs <= variantGap) {
+            // Against what was sent as well: one far-off misread must not lose the pass.
+            const double jw = std::max(jaroWinklerDistance(q.text, p.text),
+                                       jaroWinklerDistance(q.lastSentText, p.text));
+            if (p.trackId >= 0 && p.trackId == q.trackId) sim = 1.5;   // the tracker says so
+            else if (jw >= cfg_.passPlateSimilarity ||
+                     samePlateDespiteOcrNoise(q.text, p.text, cfg_.passPlateDigitDiffs) ||
+                     samePlateDespiteOcrNoise(q.lastSentText, p.text, cfg_.passPlateDigitDiffs)) sim = jw;
+        }
+        if (sim > bestSim) { bestSim = sim; match = &q; }
     }
-    // A clearly different plate at the same gate starts a new pass so two vehicles are
-    // never merged. Threshold = passPlateSimilarity (empirically 0 duplicates AND 0
-    // merges across the test set; a lower threshold merged distinct cars). OCR flicker
-    // within a pass is smoothed by the PlateProcessor consensus BEFORE it reaches here,
-    // so this does not spuriously split one car.
-    const bool differentPlate = !fresh && !st.text.empty() && !text.empty() &&
-        jaroWinklerDistance(st.text, text) < cfg_.passPlateSimilarity;
-    if (fresh || differentPlate) {
-        st.passId = generateUuidV4();
-        st.emittedEarly = false;
-        st.lastSentDir = -1;
-        st.lastInterval = 0;
-        st.lastSentText.clear();
+    if (!match) {
+        passes.emplace_back();
+        match = &passes.back();
+        match->passId = generateUuidV4();
     }
-    if (!text.empty()) st.text = text;   // keep the reference; an empty (no-OCR) frame must
-                                         // NOT erase it or the next differentPlate check fails
-    st.lastSeenMs = nowMs;
-    return st.passId;
+    match->text = p.text;
+    if (p.trackId >= 0) match->trackId = p.trackId;
+    match->lastSeenMs = nowMs;
+    if (match->lastFrame != framesProcessed_) { match->lastFrame = framesProcessed_; ++match->sightings; }
+    return *match;
+}
+
+void DetectionWorker::releasePending(Pass& pass, int direction) {
+    pass.pendingItem.plate.direction = direction;
+    pass.pendingEarly = false;
+    pass.emittedEarly = true;
+    pass.lastSentDir  = direction;
+    pass.lastSentText = pass.pendingItem.plate.text;
+    emitPlate(std::move(pass.pendingItem));
+    pass.pendingItem = PlateItem{};
+}
+
+// Feed one sighting to the pass's own size history and log the enter/exit when it is decided.
+void DetectionWorker::updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs) {
+    const double size = std::sqrt(std::max(0.0f, p.box.size.width * p.box.size.height));
+    if (size <= 0.0) return;
+    const int event = dir_.update(pass.passId, size, p.box.center.y, nowMs);
+    if (event == DirectionEstimator::Unknown) return;   // non-Unknown on announce/correction
+
+    // Per-camera polarity: does a plate approaching the camera mean ENTER? (Entry_Exit=0)
+    const bool approachEnter = cfg_.approachingIsEnter ? cfg_.approachingIsEnter(gate) : true;
+    const bool approaching   = event == DirectionEstimator::Approaching;
+    const int  direction     = approaching == approachEnter ? 1 : 2;   // 1 enter, 2 exit
+    // Label a first announce vs a later CORRECTION/flip, and include the evidence that drove
+    // it (plate size, sightings, whether the trend is locked) so a wrong one is debuggable.
+    const bool  isFlip = pass.loggedDir != 0 && pass.loggedDir != direction;
+    const char* kind   = pass.loggedDir == 0 ? "announce" : (isFlip ? "CORRECTION(flip)" : "reaffirm");
+    pass.loggedDir = direction;
+    const int  sightings = dir_.sightingCount(pass.passId);
+    const bool locked    = dir_.isLocked(pass.passId);
+    LOGI() << "DetectionWorker[" << gate << "]: " << p.text << " " << kind << " "
+           << (approaching ? "approaching" : "receding")
+           << " -> " << (direction == 1 ? "ENTER" : "EXIT")
+           << " size=" << (long)std::lround(size)
+           << " sightings=" << sightings
+           << " locked=" << (locked ? 1 : 0)
+           << " (Entry_Exit polarity approach=" << (approachEnter ? "enter" : "exit") << ")";
+    // Publish a diagnostic ONLY on a real direction flip (a corrected enter/exit) — the
+    // notable case worth surfacing in the panel. Best-effort (messages.module_diag).
+    if (diag_ && isFlip) {
+        nlohmann::json j = {
+            {"kind", "direction"}, {"event", "flip"},
+            {"gate", gate}, {"plate", p.text},
+            {"direction", direction == 1 ? "ENTER" : "EXIT"},
+            {"trend", approaching ? "approaching" : "receding"},
+            {"size", (long)std::lround(size)},
+            {"sightings", sightings}, {"locked", locked},
+            {"message", p.text + std::string(" جهت اصلاح شد -> ") + (direction == 1 ? "ENTER" : "EXIT")},
+        };
+        if (p.trackId >= 0) j["track_id"] = std::to_string(p.trackId);
+        diag_(j.dump());
+    }
 }
 
 void DetectionWorker::emitPlate(PlateItem&& out) {
@@ -277,131 +335,72 @@ void DetectionWorker::process(FrameItem& item) {
                << "' plate_boxes=" << results.size();
     }
 
-    // Infer enter/exit from how the plate's apparent size changes across sightings (low,
-    // plate-facing camera). Feed every raw detection once per frame; tag emitted plates with
-    // the committed direction. Uses a steady-clock ms timestamp so gap/cooldown are wall-time.
-    const long nowMs = nowSteadyMs();
-    if (cfg_.directionEnable && !results.empty()) {
-        // Per-camera polarity: does a plate approaching the camera mean ENTER? (Entry_Exit=0)
-        const bool approachEnter = cfg_.approachingIsEnter ? cfg_.approachingIsEnter(item.gate) : true;
-        // One gate-keyed track per pass: feed the estimator ONCE per frame with the
-        // LARGEST plate (the nearest, realest vehicle), so every sighting of the pass
-        // — regardless of OCR flicker — accumulates in a single track. More movement
-        // samples => a more accurate, refine-able enter/exit decision.
-        const PlateResult* best = nullptr; double bestSz = 0.0;
-        for (const PlateResult& r : results) {
-            if (r.text.empty()) continue;
-            const double sz = std::sqrt(std::max(0.0f, r.box.size.width * r.box.size.height));
-            if (sz > bestSz) { bestSz = sz; best = &r; }
-        }
-        int event = DirectionEstimator::Unknown;
-        if (best && bestSz > 0.0)
-            event = dir_.update(item.gate, bestSz, best->box.center.y, nowMs); // non-Unknown on announce/correction
-        const int standing = dir_.current(item.gate);
-        int direction = 0;   // 0 unknown, 1 enter, 2 exit
-        if (standing == DirectionEstimator::Approaching) direction = approachEnter ? 1 : 2;
-        else if (standing == DirectionEstimator::Receding) direction = approachEnter ? 2 : 1;
-        if (event != DirectionEstimator::Unknown && best) { // fire the enter/exit log on announce/correction
-            // Label a first announce vs a later CORRECTION/flip, and include the
-            // evidence that drove it (plate size, how many sightings accumulated,
-            // whether the trend is locked) so a wrong enter/exit is debuggable.
-            auto lit = lastLoggedDir_.find(item.gate);
-            const bool isFirst = (lit == lastLoggedDir_.end());
-            const bool isFlip  = (!isFirst && lit->second != direction);
-            const char* kind = isFirst ? "announce" : (isFlip ? "CORRECTION(flip)" : "reaffirm");
-            lastLoggedDir_[item.gate] = direction;
-            const int sightings = dir_.sightingCount(item.gate);
-            const bool locked = dir_.isLocked(item.gate);
-            LOGI() << "DetectionWorker[" << item.gate << "]: " << best->text << " " << kind << " "
-                   << (event == DirectionEstimator::Approaching ? "approaching" : "receding")
-                   << " -> " << (direction == 1 ? "ENTER" : "EXIT")
-                   << " size=" << (long)std::lround(bestSz)
-                   << " sightings=" << sightings
-                   << " locked=" << (locked ? 1 : 0)
-                   << " (Entry_Exit polarity approach=" << (approachEnter ? "enter" : "exit") << ")";
-            // Publish a diagnostic ONLY on a real direction flip (a corrected
-            // enter/exit) — the notable case worth surfacing in the panel. Best-
-            // effort: the diag sink core-publishes to messages.module_diag.
-            if (diag_ && isFlip) {
-                nlohmann::json j = {
-                    {"kind", "direction"}, {"event", "flip"},
-                    {"gate", item.gate}, {"plate", best->text},
-                    {"direction", direction == 1 ? "ENTER" : "EXIT"},
-                    {"trend", event == DirectionEstimator::Approaching ? "approaching" : "receding"},
-                    {"size", (long)std::lround(bestSz)},
-                    {"sightings", sightings}, {"locked", locked},
-                    {"message", best->text + std::string(" جهت اصلاح شد -> ") + (direction == 1 ? "ENTER" : "EXIT")},
-                };
-                if (best->trackId >= 0) j["track_id"] = std::to_string(best->trackId);
-                diag_(j.dump());
-            }
-        }
+    // Assign every trusted read to its vehicle pass, then infer enter/exit from how that pass's
+    // plate size changes across sightings (low, plate-facing camera). One sighting per pass and
+    // frame: the largest box, when the same plate was found twice.
+    const long long nowMs = cfg_.clockMs ? cfg_.clockMs() : nowSteadyMs();
+    std::vector<Pass*> passOf(results.size(), nullptr);
+    std::map<Pass*, const PlateResult*> largest;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        PlateResult& r = results[i];
+        r.timestamp = nowMs;                          // the processor's gaps are in milliseconds
+        if (!trusted(r)) continue;
+        passOf[i] = &passFor(item.gate, r, nowMs);
+        const PlateResult*& best = largest[passOf[i]];
+        if (!best || r.box.size.area() > best->box.size.area()) best = &r;
     }
+    if (cfg_.directionEnable)
+        for (auto& [pass, read] : largest) updateDirection(item.gate, *pass, *read, nowMs);
 
-    // Run each recognized plate through the processor (dedup/validate/tag) and sink the survivors.
-    for (PlateResult& p : results) {
-        const std::string ptext = p.text;             // keep the read before the processor consumes it
+    // Another vehicle is in view and a held one is not: record the held one now, because it may
+    // never be seen again.
+    if (!largest.empty())
+        for (Pass& q : passes_[item.gate])
+            if (q.pendingEarly && q.lastFrame != framesProcessed_)
+                releasePending(q, physicalDirection(q));
+
+    // Early-announce + correction, correlated by the pass id:
+    //   * FIRST kept read of a pass -> emit immediately so the owner is announced ASAP;
+    //     direction is the best physical trend so far (often 0/unknown yet).
+    //   * direction settled/changed, or the vote corrected the text -> emit a CORRECTION (same
+    //     passId, forceSend to bypass the cooldown); the backend updates the SAME row.
+    //   * otherwise -> nothing to send.
+    // A pass seen too few times never commits a direction, so it stays 0/unknown and the backend
+    // records it as «نامشخص» (not a wrong exit). The module sends the PHYSICAL trend only; the
+    // backend applies per-camera Entry/Exit polarity.
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (!passOf[i]) continue;                     // partial/garbage read
+        Pass& pass = *passOf[i];
+        PlateResult& p = results[i];
         std::optional<PlateResult> kept =
             processor_ ? processor_(std::move(p))
                        : std::optional<PlateResult>(std::move(p));
+        const int phys = cfg_.directionEnable ? physicalDirection(pass) : 0;
+
+        // A held first announce goes out once the direction settles or the hold window elapses.
+        if (pass.pendingEarly) {
+            if (phys != 0 || pass.sightings - pass.pendingSince >= cfg_.direction.announceHoldSightings)
+                releasePending(pass, phys);
+            else if (!kept) continue;
+        }
+
         if (!kept) {
-            // The processor suppressed this read as a duplicate of an already-emitted pass.
-            // That is EXACTLY the frame on which a race-emitted pass tends to get its SETTLED
-            // direction: the early announce already went out (often «unknown»), and the OCR
-            // then de-dups every later read -- so the direction CORRECTION, which used to live
-            // only on the kept path below, never fired and the passage stayed «unknown». Emit
-            // it here too, from the gate-keyed pass state, so the backend back-fills the row in
-            // place (same passId). Guarded to the SAME plate so two interleaved vehicles are
-            // never cross-corrected.
-            if (!cfg_.directionEnable) continue;
-            PassState& st = passes_[item.gate];
-            const int phys = physicalDirection(item.gate, ptext);
-            const bool samePass = st.text.empty() || ptext.empty() ||
-                jaroWinklerDistance(st.text, ptext) >= cfg_.passPlateSimilarity;
-            // (0) RELEASE A HELD EARLY ANNOUNCE. announce-hold stashes the first announce until
-            //     the direction settles; because the processor de-dups every later read of the
-            //     SAME pass, this de-dup path is the ONLY place a slow pass is re-seen -- so the
-            //     held plate MUST be freed here or it is read but never recorded. Release the
-            //     moment the direction settles, or when the hold window (announceHoldSightings,
-            //     counted in REAL sightings which grow every frame) elapses -- announced as
-            //     «unknown» rather than dropped. Same-plate guarded.
-            if (st.pendingEarly && samePass) {
-                const int sightings = dir_.sightingCount(item.gate);
-                const bool settled  = (phys != 0);
-                const bool expired  = (sightings - st.pendingSince) >= cfg_.direction.announceHoldSightings;
-                if (settled || expired) {
-                    st.lastSeenMs = nowMs;                 // this sighting keeps the pass alive
-                    st.pendingItem.plate.direction = phys; // settled trend, or 0/unknown on expiry
-                    st.emittedEarly = true;
-                    st.lastSentDir  = phys;
-                    st.pendingEarly = false;
-                    st.lastSentText = st.pendingItem.plate.text;
-                    emitPlate(std::move(st.pendingItem));  // the announce that was held, now freed
-                }
-                continue;
-            }
-            if (st.pendingEarly && !samePass) {
-                // A different vehicle holds the gate before the held one settled: flush the held
-                // plate as «unknown» so it is still recorded, then let this read proceed.
-                st.pendingItem.plate.direction = 0;
-                st.pendingEarly = false;
-                emitPlate(std::move(st.pendingItem));
-            }
-            if (st.emittedEarly && samePass && !st.passId.empty() &&
-                phys != 0 && phys != st.lastSentDir) {
-                st.lastSeenMs = nowMs;                 // this sighting keeps the pass alive
+            // The processor dropped this read as a repeat. That is exactly the frame on which an
+            // already announced pass tends to get its settled direction, so correct the row here.
+            // The text is the one already sent, not this frame's raw (possibly wrong) read.
+            if (pass.emittedEarly && phys != 0 && phys != pass.lastSentDir) {
                 PlateItem corr;
                 corr.image           = evidence;
                 corr.gate            = item.gate;
                 corr.timestamp       = item.timestamp;
-                corr.plate.text      = ptext.empty() ? st.text : ptext;
-                corr.plate.passId    = st.passId;      // SAME pass -> backend updates in place
+                corr.plate.text      = pass.lastSentText;
+                corr.plate.passId    = pass.passId;
                 corr.plate.direction = phys;
-                corr.forceSend       = true;           // bypass the per-plate cooldown
-                st.lastSentDir       = phys;
+                corr.forceSend       = true;
+                pass.lastSentDir     = phys;
                 emitPlate(std::move(corr));
             }
-            continue;                                  // processor dropped it (dup / invalid)
+            continue;
         }
 
         PlateItem out;
@@ -411,70 +410,30 @@ void DetectionWorker::process(FrameItem& item) {
         out.plate     = std::move(*kept);
         out.gate      = item.gate;
         out.timestamp = item.timestamp;
+        out.plate.passId = pass.passId;
 
-        // Early-announce + correction, correlated by a stable per-pass id:
-        //   * FIRST sighting of a pass  -> emit immediately so the owner is announced
-        //     ASAP; direction is the best physical trend so far (often 0/unknown yet).
-        //   * later sighting where the physical direction has settled/changed -> emit a
-        //     CORRECTION (same passId, forceSend to bypass the cooldown); the backend
-        //     updates the SAME passage row instead of creating a new one.
-        //   * otherwise (already announced, direction unchanged) -> suppress, no flood.
-        // A pass seen too few times never commits a direction, so it stays 0/unknown
-        // and the backend records it as «نامشخص» (not a wrong exit). The module sends
-        // the PHYSICAL trend only; the backend applies per-camera Entry/Exit polarity.
-        out.plate.passId = passIdFor(item.gate, out.plate.text, nowMs);   // manages passes_[gate]
-        const int phys = cfg_.directionEnable ? physicalDirection(item.gate, out.plate.text) : 0;
-        PassState& st = passes_[item.gate];   // SAME gate-keyed pass state passIdFor maintains
-        // Two vehicles interleaving at the gate: if a DIFFERENT vehicle's early announce is still
-        // held (pendingEarly), it MUST be flushed before this one is stashed — otherwise the
-        // announce-hold stash below (`st.pendingItem = out`) overwrites and silently loses it, so
-        // that car is read but never recorded. Record it as «unknown» (its direction never
-        // settled), mirroring the same guard on the de-dup path above.
-        if (st.pendingEarly && !st.pendingItem.plate.text.empty() && !out.plate.text.empty() &&
-            jaroWinklerDistance(st.pendingItem.plate.text, out.plate.text) < cfg_.passPlateSimilarity) {
-            st.pendingItem.plate.direction = 0;   // never settled -> unknown, but still recorded
-            st.pendingEarly = false;
-            emitPlate(std::move(st.pendingItem));
-        }
-        if (!st.emittedEarly) {
-            // Announce-hold: wait for the direction to SETTLE before the first announce, so
-            // the first stored row already carries entry/exit instead of «unknown». Bounded
-            // by announceHoldSightings kept reads so a genuinely short/undecidable pass is
-            // still announced (as unknown) and never lost. 0 => announce immediately (legacy).
+        if (!pass.emittedEarly) {
             const int hold = cfg_.directionEnable ? cfg_.direction.announceHoldSightings : 0;
             if (hold > 0 && phys == 0) {
-                // Hold the first announce for the direction to settle -- but STASH the plate so a
-                // later (de-duped) frame can still release it. The old code `continue`d and
-                // dropped it, relying on a future KEPT read; the processor de-dups every later
-                // read of the pass, so at low speed that read never comes and the plate was read
-                // but never recorded. The de-dup path above frees this within the hold window.
-                if (!st.pendingEarly)
-                    st.pendingSince = cfg_.directionEnable ? dir_.sightingCount(item.gate) : 0;
-                st.pendingEarly = true;
-                st.pendingItem  = std::move(out);
+                // Hold the first announce for the direction to settle; a later text correction
+                // while held just replaces the stash.
+                if (!pass.pendingEarly) pass.pendingSince = pass.sightings;
+                pass.pendingEarly = true;
+                pass.pendingItem  = std::move(out);
                 continue;
             }
             out.plate.direction = phys;
-            st.emittedEarly = true;
-            st.lastSentDir   = phys;
-            st.pendingEarly  = false;
-            st.lastSentText  = out.plate.text;
-            emitPlate(std::move(out));                      // EARLY (now usually with a settled direction)
-        } else if ((phys != 0 && phys != st.lastSentDir) ||
-                   (!out.plate.text.empty() && out.plate.text != st.lastSentText)) {
-            // Re-emit a CORRECTION (same passId, forceSend) when EITHER the direction
-            // settled/flipped OR the weighted-consensus vote corrected the plate TEXT.
-            // Previously only a direction change re-emitted, so a text-only consensus
-            // correction after the early announce was silently dropped here — the live
-            // view kept the wrong early read. out.plate.votes carries the vote strength
-            // so the backend keeps the higher-voted text.
-            if (phys != 0) { out.plate.direction = phys; st.lastSentDir = phys; }
-            else           { out.plate.direction = st.lastSentDir >= 0 ? st.lastSentDir : 0; }
-            out.forceSend   = true;                         // bypass the per-plate cooldown
-            st.lastSentText = out.plate.text;
+            pass.emittedEarly = true;
+            pass.lastSentDir  = phys;
+            pass.lastSentText = out.plate.text;
+            emitPlate(std::move(out));
+        } else if ((phys != 0 && phys != pass.lastSentDir) || out.plate.text != pass.lastSentText) {
+            if (phys != 0) pass.lastSentDir = phys;
+            out.plate.direction = std::max(0, pass.lastSentDir);
+            out.forceSend     = true;                 // bypass the per-plate cooldown
+            pass.lastSentText = out.plate.text;       // votes let the backend keep the best text
             emitPlate(std::move(out));
         }
-        // else: already announced with the same text and direction -> nothing to send.
     }
 }
 

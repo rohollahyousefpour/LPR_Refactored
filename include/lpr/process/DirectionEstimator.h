@@ -93,7 +93,10 @@ public:
     // annotating the later frames. `key` is a stable identity for the vehicle (plate text,
     // optionally gate-scoped). `sizePx` is the plate's apparent size in pixels (e.g. sqrt(box
     // area)); `yCenterPx` its vertical centre; `tsMs` a monotonic millisecond timestamp.
-    int update(const std::string& key, double sizePx, double yCenterPx, long tsMs);
+    int update(const std::string& key, double sizePx, double yCenterPx, long long tsMs);
+
+    // Drop a key's history (its vehicle has left for good), so per-pass keys do not pile up.
+    void forget(const std::string& key) { tracks_.erase(key); }
 
     // Direction already committed for a key without adding a sighting (0 if none / reset).
     int current(const std::string& key) const;
@@ -108,12 +111,12 @@ private:
     struct Track {
         std::deque<double> sizes;
         std::deque<double> ys;
-        long lastTs    = 0;
-        long lastInterval = 0;      // recent inter-sighting gap (for cadence-aware reset)
+        long long lastTs = 0;
+        long long lastInterval = 0;      // recent inter-sighting gap (for cadence-aware reset)
         int  reported  = Unknown;   // last direction emitted this pass (refined over sightings)
         int  pendingDir = Unknown;  // direction of the current agreement streak
         int  agree     = 0;         // consecutive images agreeing on pendingDir
-        long decidedTs = 0;         // when the pass was finalized (drives the cooldown reset)
+        long long decidedTs = 0;      // when the pass was finalized (drives the cooldown reset)
         bool locked    = false;     // enough movement confirmed the trend -> no more changes
     };
     Config cfg_;

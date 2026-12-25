@@ -101,7 +101,10 @@ int main() {
         // Slow recede: 56 -> 51 over 6 reads.
         DirectionEstimator d(sc);
         for (int i = 0; i < 5; ++i) d.update("g:SLOWR", 56 - i, 100, 1000 + i * 100);
-        LPR_CHECK(d.update("g:SLOWR", 51, 100, 1500) == DirectionEstimator::Receding);
+        // 51/56 = 0.91 is still within exitPeakGuardRatio of the peak -> the exit waits...
+        LPR_CHECK(d.update("g:SLOWR", 51, 100, 1500) == DirectionEstimator::Unknown);
+        // ...until the plate has really shrunk below it (50/56 = 0.89).
+        LPR_CHECK(d.update("g:SLOWR", 50, 100, 1600) == DirectionEstimator::Receding);
     }
     {
         DirectionEstimator::Config sc = cfg;
@@ -216,6 +219,19 @@ int main() {
         LPR_CHECK(d.update("g:CAD", 30, 100, 1000) == DirectionEstimator::Unknown);      // t=1s
         LPR_CHECK(d.update("g:CAD", 40, 100, 5000) == DirectionEstimator::Unknown);      // t=5s (gap 4s > 3s)
         LPR_CHECK(d.update("g:CAD", 55, 100, 9000) == DirectionEstimator::Approaching);  // t=9s -> decides
+    }
+    // Burst cadence (two frames ~300 ms apart, then ~1.7 s of nothing): the pause between
+    // bursts is shorter than trackGapMs, so it must not be taken for a new pass.
+    {
+        DirectionEstimator d{DirectionEstimator::Config{}};
+        LPR_CHECK(d.update("g:BURST", 77, 100, 1300) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BURST", 112, 100, 1600) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BURST", 110, 100, 3300) == DirectionEstimator::Approaching);
+        d.update("g:BURST", 131, 100, 3600);
+        d.update("g:BURST", 144, 100, 5300);
+        LPR_CHECK(d.sightingCount("g:BURST") == 5);
+        d.forget("g:BURST");
+        LPR_CHECK(d.current("g:BURST") == DirectionEstimator::Unknown);
     }
     // A genuinely large gap (beyond any cadence, > 4*trackGapMs) DOES start a fresh pass.
     {

@@ -16,6 +16,12 @@ if(TARGET lpr_manager)
   add_test(NAME detection_interleave COMMAND test_detection_interleave)
 endif()
 
+if(TARGET lpr_manager)
+  add_executable(test_burst_passes test_burst_passes.cpp)
+  target_link_libraries(test_burst_passes PRIVATE lpr_manager)
+  add_test(NAME burst_passes COMMAND test_burst_passes)
+endif()
+
 # Manual latency probe (not a ctest): lag_probe <type_of_link> <address> [delayMs] [seconds].
 if(TARGET lpr_manager)
   add_executable(lag_probe lag_probe.cpp)

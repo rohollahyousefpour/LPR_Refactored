@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,16 +64,25 @@ public:
         // Per-camera Entry_Exit polarity: true => a plate approaching the camera means ENTER
         // (Entry_Exit=0); false => approaching means EXIT (Entry_Exit=1). Null => treat as true.
         std::function<bool(const std::string& gate)> approachingIsEnter;
-        // A quiet gap (ms) longer than this ends a vehicle pass; the same plate seen
-        // again after it starts a NEW pass with a fresh passId. Mirrors the backend's
-        // pass-correlation window intent (kept small so distinct passes never merge).
-        long passGapMs = 5000;
+        // OCR variants of one plate are joined to the same pass for up to this long (ms) after
+        // it was last seen. Keep it equal to the plate processor's passGapMs: a read the
+        // processor drops as a repeat must belong to a pass that was already announced.
+        long variantWindowMs = 12000;
+        // The EXACT same plate seen again within this window (ms) is still the same pass, so
+        // its row is updated rather than duplicated. Matches the sender's resend cooldown.
+        long samePlateWindowMs = 60000;
         // Two consecutive reads at a gate whose plate texts are at least this
         // Jaro-Winkler similar are treated as the SAME pass (so OCR flicker between
         // the early announce and the settled correction keeps one passId, and the
         // backend can merge them instead of inserting a duplicate). A clearly
         // different plate (below this) starts a new pass.
         double passPlateSimilarity = 0.85;
+        int    passPlateDigitDiffs = 2;   // see samePlateDespiteOcrNoise()
+        // Reads that fail this (partial/garbage OCR) neither start a pass nor count towards a
+        // direction. Null => every non-empty read is trusted.
+        std::function<bool(const PlateResult&)> trustedRead;
+        // Millisecond clock for all pass/direction timing. Null => steady clock (tests inject one).
+        std::function<long long()> clockMs;
     };
 
     DetectionWorker(std::shared_ptr<FrameQueue> input, IPlateRecognizer& recognizer, Config cfg);
@@ -92,6 +102,7 @@ public:
     // config is all POD, so a concurrent update() on the worker thread only ever sees a
     // benign field-mix, never a torn pointer.
     void setDirectionConfig(const DirectionEstimator::Config& c) { dir_.setConfig(c); cfg_.direction = c; }
+    void setPassWindows(long variantMs, long samePlateMs) { cfg_.variantWindowMs = variantMs; cfg_.samePlateWindowMs = samePlateMs; }
     // Publish detection annotations here so the (continuously-fed) live stream can draw them.
     void setLiveOverlay(LiveOverlay* o) { overlay_ = o; }
     void setPlateFilter(PlateFilter f);                    // bool predicate -> processor
@@ -108,31 +119,39 @@ private:
     void run();
     void process(FrameItem& item);
 
-    // Direction delivery. All touched only on the worker thread.
-    static long nowSteadyMs();
-    int  physicalDirection(const std::string& gate, const std::string& text); // trend only -> 0/1/2
-    std::string passIdFor(const std::string& gate, const std::string& text, long nowMs);
-    void emitPlate(PlateItem&& out);          // sink + platesEmitted_ counter
+    // One vehicle pass at a gate. Each pass has its OWN size history in dir_ (keyed by passId),
+    // so a car is never measured against the car before it, and two cars in view at once do
+    // not disturb each other. passId is sent with the first announce and every correction, so
+    // the backend updates one row.
+    // pendingEarly/pendingItem implement the announce-hold WITHOUT losing the plate: a held
+    // first announce is stashed and released once the direction settles or the hold window
+    // (pendingSince, counted in sightings) elapses.
+    struct Pass {
+        std::string   passId;
+        std::string   text;                 // latest trusted read
+        int           trackId = -1;         // vehicle track id, when tracking is on
+        long long     lastSeenMs = 0;
+        std::uint64_t lastFrame = 0;        // framesProcessed_ when last seen
+        int           sightings = 0;        // frames this pass was seen in
+        bool          emittedEarly = false; // the first announce went out
+        int           lastSentDir = -1;     // last physical direction sent
+        std::string   lastSentText;         // last plate text sent
+        int           loggedDir = 0;        // last enter/exit logged (0 none): announce vs flip
+        bool          pendingEarly = false;
+        PlateItem     pendingItem;
+        int           pendingSince = 0;
+    };
 
-    // Per-pass state (key = gate + ":" + plate text) for early-announce + correction:
-    // a stable passId reused across the pass, whether the early event fired, and the
-    // last physical direction sent (to avoid re-sending an unchanged direction).
-    // pendingEarly/pendingItem/pendingSince implement the announce-hold WITHOUT losing the
-    // plate: when the first announce is held for the direction to settle, the plate is STASHED
-    // here (not dropped). The processor de-dups every later read of the same pass, so the held
-    // announce is released from the de-dup path (see process()) as soon as the direction settles
-    // or the hold window elapses -- otherwise a slow vehicle was read but never recorded.
-    // pendingSince is the dir_ sighting count when the hold began, so the window is measured in
-    // REAL sightings (which grow every frame) not kept reads (which de-dup pins at 1).
-    struct PassState { std::string passId; std::string text; long lastSeenMs = 0; long lastInterval = 0; bool emittedEarly = false; int lastSentDir = -1;
-                       std::string lastSentText;   // last plate TEXT emitted for this pass, so a
-                                                   // consensus text-correction (same direction) is
-                                                   // re-emitted instead of silently swallowed.
-                       bool pendingEarly = false; PlateItem pendingItem; int pendingSince = 0; };
-    std::unordered_map<std::string, PassState> passes_;
-    // Last enter/exit direction we LOGGED per gate, so the direction line can label
-    // a first announce vs a later CORRECTION/flip (for debugging wrong enter/exit).
-    std::unordered_map<std::string, int> lastLoggedDir_;
+    // Direction delivery. All touched only on the worker thread.
+    static long long nowSteadyMs();
+    bool  trusted(const PlateResult& p) const;
+    Pass& passFor(const std::string& gate, const PlateResult& p, long long nowMs);
+    void  updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs);
+    int   physicalDirection(const Pass& pass) const;   // trend only -> 0/1/2
+    void  releasePending(Pass& pass, int direction);
+    void  emitPlate(PlateItem&& out);                  // sink + platesEmitted_ counter
+
+    std::unordered_map<std::string, std::list<Pass>> passes_;   // by gate; stable addresses
 
     std::shared_ptr<FrameQueue>  input_;
     IPlateRecognizer&            recognizer_;
@@ -142,7 +161,7 @@ private:
     RoiPolygonProvider           roiPolygon_;
     DiagSink                     diag_;                // optional module-diag publisher
     LiveOverlay*                 overlay_ = nullptr;   // not owned
-    DirectionEstimator           dir_;                 // enter/exit from plate growth
+    DirectionEstimator           dir_;                 // enter/exit from plate growth, keyed by passId
     std::vector<FrameObserver>   observers_;
     std::shared_ptr<PlateQueue>  plateQueue_;   // kept alive when used as the sink
 
