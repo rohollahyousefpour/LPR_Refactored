@@ -26,6 +26,7 @@
 #include "lpr/services/RecordingService.h"
 #include "lpr/services/LiveViewService.h"
 #include "lpr/services/CommandRouter.h"
+#include "lpr/services/MilesightRelay.h"
 #include "lpr/net/PlateSender.h"
 #include "lpr/net/MediaSender.h"
 #include "lpr/net/CameraStatusNotifier.h"
@@ -173,6 +174,7 @@ private:
     std::unique_ptr<CameraStatusNotifier> notifier_;
     std::unique_ptr<HeartbeatMonitor>     heartbeat_;
     std::unique_ptr<CommandRouter>        router_;
+    std::unique_ptr<MilesightRelay>       milesight_;   // camera_http commands
     std::unique_ptr<DetectionWorker>      worker_;   // declared last -> destroyed first
 
     std::mutex        bootMtx_;

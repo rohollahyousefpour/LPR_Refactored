@@ -144,6 +144,16 @@ void Application::onAuthReply(const std::string& payload) {
 }
 
 void Application::subscribeToCommands() {
+    if (!milesight_) {
+        milesight_ = std::make_unique<MilesightRelay>(
+            [](int cameraId) {
+                return SettingsManager::instance().getCameraSettingByIdAndKey<std::string>(
+                    cameraId, "CameraAddress");
+            },
+            [this](const std::string& payload) {
+                transport_->publish("response." + clientId_, payload);
+            });
+    }
     const std::string cmd = "command." + clientId_;
     transport_->subscribe(cmd, [this](const std::string&, const std::string& p) { onCommand(p); });
     LOGI() << "Application: subscribed to commands on '" << cmd << "'";
@@ -166,6 +176,13 @@ void Application::onCommand(const std::string& payload) {
         // reader exits and re-launches.
         bool restartAfterAck = false;
         bool updateAfterAck = false;
+        if (ct == "camera_http") {
+            // Answered by the relay with the request id, not by the generic ack below: a
+            // reader without this command only sends that ack, which is how the backend
+            // tells an old reader from a finished call.
+            milesight_->handle(cmd);
+            return;
+        }
         if (router_) {
             if      (ct == "recording")  { LOGI() << "Application: -> startRecording"; router_->startRecording(cmd); }
             else if (ct == "streaming")  { LOGI() << "Application: -> liveView";       router_->liveView(cmd); }
@@ -916,6 +933,7 @@ void Application::stop() {
     if (worker_)   worker_->stop();
     if (heartbeat_) heartbeat_->stop();
     if (sender_)   sender_->stop();
+    if (milesight_) milesight_->stop();   // its replies go out through transport_
     // Destroy the transport now (closes NATS subscriptions) BEFORE the command/settings
     // handlers that captured `this` are torn down, so no late callback can fire into them.
     transport_.reset();

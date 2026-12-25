@@ -343,6 +343,23 @@ if(OpenCV_FOUND)
   target_link_libraries(lpr_process PUBLIC lpr_core lpr_detect lpr_json ${OpenCV_LIBS})
   message(STATUS "  + plate processing: PlateProcessor")
 
+  # ---- Milesight camera control (backend camera_http commands -> the camera's HTTP API) ----
+  add_library(lpr_milesight STATIC src/services/MilesightRelay.cpp src/net/CameraHttpClient.cpp)
+  target_include_directories(lpr_milesight PUBLIC include)
+  target_link_libraries(lpr_milesight PUBLIC lpr_log lpr_json)
+  if(WIN32)
+    target_link_libraries(lpr_milesight PRIVATE winhttp)
+  else()
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+      target_link_libraries(lpr_milesight PRIVATE CURL::libcurl)
+      target_compile_definitions(lpr_milesight PRIVATE LPR_WITH_CURL)
+    else()
+      message(WARNING "libcurl not found -> Milesight camera control is disabled in this build "
+                      "(install libcurl4-openssl-dev, or add 'curl' via vcpkg)")
+    endif()
+  endif()
+
   # ---- services (recording, live view, command routing) ----
   add_library(lpr_services STATIC
     src/services/RecordingService.cpp
@@ -350,7 +367,7 @@ if(OpenCV_FOUND)
     src/services/LiveViewService.cpp
     src/services/CommandRouter.cpp)
   target_include_directories(lpr_services PUBLIC include ${OpenCV_INCLUDE_DIRS})
-  target_link_libraries(lpr_services PUBLIC lpr_log lpr_json ${OpenCV_LIBS})
+  target_link_libraries(lpr_services PUBLIC lpr_log lpr_json lpr_milesight ${OpenCV_LIBS})
   # Direct FFmpeg (avcodec/avformat/avutil/swscale) for the h264_mf recorder — small, browser-
   # playable H.264 with no extra DLL (cv::VideoWriter can't select that encoder). Optional: without
   # it, FfmpegH264Writer compiles as a stub and recording falls back to cv::VideoWriter (mp4v).
