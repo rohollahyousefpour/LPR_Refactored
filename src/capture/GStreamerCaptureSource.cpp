@@ -232,6 +232,11 @@ void GStreamerCaptureSource::onPadAdded(GstElement* /*src*/, GstPad* newPad, gpo
     if (!depay || !parse || !decoder) { LOGE() << "GStreamer: failed to create decode elements for " << enc; return; }
 
     GstElement* queue = gst_element_factory_make("queue", nullptr);
+    // Decoded frames: keep at most 2 and drop the OLDEST when full, so a slow consumer can
+    // never make the pipeline lag behind the camera.
+    g_object_set(queue, "max-size-buffers", 2u, "max-size-bytes", 0u, "max-size-time", (guint64)0,
+                 nullptr);
+    gst_util_set_object_arg(G_OBJECT(queue), "leaky", "downstream");
     GstElement* conv  = gst_element_factory_make("videoconvert", nullptr);
     GstElement* cf    = gst_element_factory_make("capsfilter", nullptr);
     GstCaps*    bgr   = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGR", nullptr);
