@@ -149,6 +149,36 @@ const std::vector<Read> kMisreads = {
     {120600, 298, 97, "66m55458", 0.99f}, {120800, 298, 100, "66m55458", 0.91f}, {121000, 363, 105, "66p88488", 0.89f},
 };
 
+// The barrier arm over the lower part of a plate: one weak read of an unrelated number.
+const std::vector<Read> kBarrier = {
+    {1000, 170, 48, "52d35076", 0.999f}, {1300, 178, 50, "52d35076", 0.999f}, {1600, 183, 52, "52d35076", 0.999f},
+    {1900, 183, 40, "51d13866", 0.897f}, {2200, 185, 52, "52d35076", 0.999f}, {2500, 190, 54, "52d35076", 0.999f},
+    // A weakly read car right behind another one is further away: recorded at its first read.
+    {60000, 170, 48, "77m94093", 0.999f}, {60300, 178, 50, "77m94093", 0.999f}, {60600, 183, 52, "77m94093", 0.999f},
+    {60900, 120, 34, "15k57483", 0.90f},
+    // At the same place and size a weak read counts from the second time on.
+    {120000, 170, 48, "66m55458", 0.999f}, {120300, 178, 50, "66m55458", 0.999f}, {120600, 183, 52, "66m55458", 0.999f},
+    {120900, 180, 50, "42n98026", 0.90f}, {121200, 182, 51, "42n98026", 0.90f},
+};
+
+// A car comes to the barrier, rolls back a little and comes on again (real reads, plate changed).
+// The roll back used to turn its entry into an exit.
+const std::vector<Read> kRollBack = {
+    {1000, 192, 53, "36k25782", 0.97f}, {1500, 204, 56, "36k25783", 0.914f}, {2000, 203, 57, "36k25782", 0.933f},
+    {2500, 212, 56, "36k2578", 0.995f}, {3000, 213, 59, "36k25787", 0.989f}, {3500, 220, 61, "36k2578", 0.997f},
+    {4000, 221, 58, "36k25787", 0.921f}, {4500, 231, 61, "36k2578", 0.999f}, {5000, 216, 60, "36k25787", 0.988f},
+    {5333, 239, 62, "36k25787", 0.931f}, {5666, 234, 59, "36k25787", 0.984f}, {6000, 239, 62, "36k25787", 0.973f},
+    {7000, 233, 63, "36k25787", 0.993f}, {7500, 233, 64, "36k25787", 0.892f}, {8000, 245, 67, "36k25783", 0.986f},
+    {8500, 253, 67, "36k2578", 0.999f}, {9000, 276, 70, "36k2578", 0.998f}, {9500, 274, 69, "36k25782", 0.9997f},
+    {10000, 277, 72, "36k25782", 0.955f}, {13000, 331, 48, "34v257", 0.773f}, {13333, 287, 72, "36k2578", 0.987f},
+    {13666, 286, 73, "36k25782", 0.997f}, {14000, 270, 70, "36k25782", 0.997f}, {14333, 258, 66, "36k25782", 0.988f},
+    {14666, 261, 65, "36k25782", 0.9999f}, {15000, 247, 64, "36k25782", 0.989f}, {15333, 246, 62, "36k25782", 0.982f},
+    {15666, 241, 63, "36k25782", 0.9999f}, {16000, 230, 62, "36k25782", 0.9999f}, {16500, 239, 61, "36k25782", 0.999f},
+    {17000, 244, 61, "36k25782", 0.9999f}, {17333, 238, 64, "36k25782", 0.9999f}, {17666, 253, 65, "36k25782", 0.999f},
+    {18000, 264, 64, "36k25782", 0.925f}, {18333, 264, 72, "36k25782", 0.933f}, {18666, 289, 73, "36k2578", 0.993f},
+    {19000, 313, 80, "36k257", 0.923f},
+};
+
 // Cars that must keep their own row although the next plate is read within a second.
 const std::vector<Read> kNotMisreads = {
     // Five characters agree, but the plate behind is further away.
@@ -256,6 +286,14 @@ void checkMisreads() {
     expectRow(rows, "47k42242", 1);
     expectRow(rows, "23m18838", 1);
     expectRow(rows, "66m55458", 1);
+
+    rows = replay(kBarrier, -1);
+    LPR_CHECK(rows.size() == 5);
+    for (const Row& r : rows) LPR_CHECK(r.text != "51d13866");
+
+    rows = replay(kRollBack, -1);
+    LPR_CHECK(rows.size() == 1);
+    LPR_CHECK(rows[0].direction == 1);
 
     rows = replay(kNotMisreads, -1);
     LPR_CHECK(rows.size() == 6);

@@ -42,15 +42,39 @@ bool DirectionEstimator::isLocked(const std::string& key) const {
     return it != tracks_.end() && it->second.locked;
 }
 
+// A car in view after its direction was finalized. It used to be judged as a new pass after the
+// cooldown or a pause of some seconds, so a car waiting at the barrier that rolled back a little
+// was turned from entry into exit. Now only a movement larger than the pass so far reverses the
+// decision, on two reads in a row: it becomes an exit when, after the cooldown, the plate has
+// shrunk far below its largest size, and an entry as soon as it has clearly grown beyond it.
+int DirectionEstimator::reconsider(Track& t, double sizePx, long long tsMs) {
+    if (sizePx <= 0) return Unknown;
+    const bool against = t.reported == Approaching
+        ? sizePx <= cfg_.reverseShrinkRatio * t.peak && tsMs - t.decidedTs > cfg_.cooldownMs
+        : sizePx >= cfg_.minGrowthRatio * t.peak;
+    if (!against) {
+        t.against = 0;
+        if (t.reported == Approaching) t.peak = std::max(t.peak, sizePx);
+        return Unknown;
+    }
+    if (++t.against < 2) return Unknown;
+    t.reported  = t.reported == Approaching ? Receding : Approaching;
+    t.peak      = sizePx;
+    t.against   = 0;
+    t.decidedTs = tsMs;
+    return t.reported;
+}
+
 int DirectionEstimator::update(const std::string& key, double sizePx, double yCenterPx, long long tsMs) {
     Track& t = tracks_[key];
 
-    // Start a fresh pass if the plate has been gone a while, or a FINALIZED decision's
-    // cooldown has elapsed (so the same plate driving back out later is judged afresh).
+    // Start a fresh pass if the plate has been gone a while (so the same plate driving back
+    // out later is judged afresh). While it stays in view, a finalized decision is only
+    // reversed by reconsider() below.
     // Cadence-aware "new pass" reset: a real gap must exceed the configured trackGapMs
     // AND be well beyond the recent inter-sighting interval — so a genuinely SLOW
     // detection cadence (interval > trackGapMs) does NOT reset the track on every frame
-    // (which would leave it stuck at «unknown» forever). The cooldown reset is separate.
+    // (which would leave it stuck at «unknown» forever).
     // BOTH conditions are required: cameras that deliver a whole GOP at once give two
     // sightings some 300 ms apart and then nothing for ~2 s, and judging that pause against
     // the short interval alone restarted the pass on every burst, before minSightings.
@@ -62,14 +86,18 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
         else if (gap > cfg_.trackGapMs && t.lastInterval > 0 && gap > 3 * t.lastInterval) reset = true;
         else t.lastInterval = gap;   // first gap (or in-cadence) -> learn it, don't reset
     }
-    if (!reset && t.locked && tsMs - t.decidedTs > cfg_.cooldownMs) reset = true;
+    // Same size as before the pause: the car stood there, unread because the plate was covered
+    // or because nothing moved, and it is still the same pass.
+    if (reset && t.lastSize > 0 && sizePx >= 0.75 * t.lastSize && sizePx <= 1.35 * t.lastSize) reset = false;
     if (reset) t = Track{};
     t.lastTs = tsMs;
+    if (sizePx > 0) t.lastSize = sizePx;
 
-    if (t.locked) return Unknown;                        // finalized this pass -> no repeat events
+    if (t.locked) return reconsider(t, sizePx, tsMs);    // finalized: no repeat events
 
     if (sizePx > 0) {
         t.sizes.push_back(sizePx); t.ys.push_back(yCenterPx);
+        t.peak = std::max(t.peak, sizePx);
         // Bound memory for a vehicle idling in view with no gap reset. Drop the oldest;
         // the trend baseline stays wide (kMaxSamples/4 at each end via trendWindow).
         constexpr size_t kMaxSamples = 600;

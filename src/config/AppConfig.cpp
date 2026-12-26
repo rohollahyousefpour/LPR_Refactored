@@ -1,4 +1,5 @@
 #include "lpr/config/AppConfig.h"
+#include "lpr/Log.h"
 
 #include <fstream>
 #include <iostream>
@@ -73,7 +74,7 @@ AppConfig::AppConfig(const std::string& configPath) {
         if (line.empty() || line[0] == '#') continue;
         const auto pos = line.find('=');
         if (pos == std::string::npos) {
-            std::cerr << "Invalid line in config file: " << line << "\n";
+            std::cerr << "Invalid line in config file: " << maskCredentials(line) << "\n";
             continue;
         }
         d.insert({ trim(line.substr(0, pos)), trim(line.substr(pos + 1)) });

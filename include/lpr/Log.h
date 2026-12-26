@@ -16,6 +16,10 @@ namespace lpr {
 enum class Level { Trace, Debug, Info, Warning, Error, Fatal };
 const char* toString(Level lvl);
 
+// Replace the user name and password in every address ("rtsp://user:pw@host/x" becomes
+// "rtsp://***@host/x"). Logger::write applies it to every line, whatever its level.
+std::string maskCredentials(const std::string& text);
+
 class Logger {
 public:
     static Logger& instance();

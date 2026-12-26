@@ -1,6 +1,7 @@
 #include "lpr/Log.h"
 #include "lpr/util/Time.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -20,6 +21,28 @@ const char* toString(Level lvl) {
         case Level::Fatal:   return "FATAL";
     }
     return "UNKNOWN";
+}
+
+std::string maskCredentials(const std::string& text) {
+    std::string out;
+    std::size_t pos = 0;
+    for (std::size_t scheme; (scheme = text.find("://", pos)) != std::string::npos;) {
+        const std::size_t begin = scheme + 3;
+        // An address ends at a blank, a quote or a bracket; its user part ends at the LAST '@',
+        // because a camera password may itself contain '@', ':' or '/'.
+        const std::size_t end = std::min(text.find_first_of(" \t\r\n\"'<>,;)}]", begin), text.size());
+        const std::size_t at  = text.substr(begin, end - begin).rfind('@');
+        out.append(text, pos, begin - pos);
+        pos = begin;
+        if (at != std::string::npos) {
+            out += "***";
+            pos = begin + at;
+        } else if (text.compare(end, 4, " ...") == 0) {     // a dump cut off inside the address
+            out += "***";
+            pos = end;
+        }
+    }
+    return out.append(text, pos, std::string::npos);
 }
 
 Logger& Logger::instance() {
@@ -115,7 +138,8 @@ bool Logger::isEnabled(Level lvl) const {
     return static_cast<int>(lvl) >= static_cast<int>(minLevel_);
 }
 
-void Logger::write(Level lvl, const std::string& message) {
+void Logger::write(Level lvl, const std::string& rawMessage) {
+    const std::string message = maskCredentials(rawMessage);
     const std::string ts  = formatLocalTime("%Y-%m-%d %H:%M:%S");
     const std::string iso = formatLocalTime("%Y-%m-%dT%H:%M:%S");   // ISO-ish, for the live stream
     const std::string day = formatLocalTime("%Y-%m-%d");

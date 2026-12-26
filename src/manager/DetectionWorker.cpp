@@ -118,13 +118,35 @@ DetectionWorker::Pass* DetectionWorker::continuedPass(std::list<Pass>& passes, c
     return last;
 }
 
+// Something in front of a plate (the barrier arm) can turn it into a complete but unrelated
+// number, read with low confidence. Where a car read several times was seen a moment ago, such a
+// read starts a new row only when it is read a second time.
+bool DetectionWorker::holdWeakRead(std::list<Pass>& passes, const PlateResult& p, long long nowMs) const {
+    constexpr long long kMaxGapMs = 1500;
+    constexpr float     kWeak     = 0.92f;
+    if (p.confidence >= kWeak) return false;
+    for (Pass& q : passes) {
+        if (q.sightings < 3 || nowMs - q.lastSeenMs > kMaxGapMs) continue;
+        const double ratio = plateSize(p) / std::max(1.0, q.lastSize);   // a car behind is smaller
+        if (ratio < 0.75 || ratio > 1.35) continue;
+        const cv::Point2f move = p.box.center - q.lastCenter;
+        if (std::hypot(move.x, move.y) > 1.5 * std::max(p.box.size.width, p.box.size.height)) continue;
+        if (!q.weakText.empty() &&
+            sameVehicleText(q.weakText, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs)) return false;
+        q.weakText = p.text;
+        return true;
+    }
+    return false;
+}
+
 // The pass a trusted read belongs to, created when it is a new vehicle. An OCR variant joins
 // the most similar pass seen recently; after that only the exact same plate does, and only
 // within the window in which the sender would drop it as a repeat. Joining matters both ways: a
 // second passId for one car makes the backend store a second row, and one passId for two cars
 // makes it overwrite the first car's row. So only the text decides, never the vehicle track id,
 // which the tracker hands on to a car following closely.
-DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs,
+// nullptr: a weak read that is ignored for now, see holdWeakRead().
+DetectionWorker::Pass* DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs,
                                                  bool alone) {
     const long long variantGap = cfg_.variantWindowMs;
     const long long exactGap   = std::max<long long>(variantGap, cfg_.samePlateWindowMs);
@@ -160,6 +182,11 @@ DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const P
                << match->text << "' (same place, size " << std::lround(match->lastSize) << " -> "
                << std::lround(plateSize(p)) << ")";
     }
+    if (!match && alone && holdWeakRead(passes, p, nowMs)) {
+        LOGI() << "DetectionWorker[" << gate << "]: weak read '" << p.text << "' (" << p.confidence
+               << ") in place of a known car ignored unless it is read again";
+        return nullptr;
+    }
     if (!match) {
         passes.emplace_back();
         match = &passes.back();
@@ -170,7 +197,7 @@ DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const P
     match->lastSize   = plateSize(p);
     match->lastCenter = p.box.center;
     if (match->lastFrame != framesProcessed_) { match->lastFrame = framesProcessed_; ++match->sightings; }
-    return *match;
+    return match;
 }
 
 void DetectionWorker::releasePending(Pass& pass, int direction) {
@@ -398,7 +425,8 @@ void DetectionWorker::process(FrameItem& item) {
         PlateResult& r = results[i];
         r.timestamp = nowMs;                          // the processor's gaps are in milliseconds
         if (!trusted(r)) continue;
-        passOf[i] = &passFor(item.gate, r, nowMs, alone);
+        passOf[i] = passFor(item.gate, r, nowMs, alone);
+        if (!passOf[i]) continue;
         r.passId = passOf[i]->passId;                 // the vote follows the pass
         const PlateResult*& best = largest[passOf[i]];
         if (!best || r.box.size.area() > best->box.size.area()) best = &r;

@@ -1,4 +1,5 @@
 #include "lpr/net/ModuleDiag.h"
+#include "lpr/Log.h"
 
 #include <chrono>
 #include <mutex>
@@ -64,13 +65,14 @@ void cameraFault(const std::string& cameraId,
         sink = g_sink;   // copy the callable, then publish outside the lock
     }
 
+    // For an RTSP camera the serial is its address; the login in it must not leave this machine.
     nlohmann::json j = {
         {"kind",      "camera"},
         {"event",     code},
         {"level",     level ? level : "WARNING"},
         {"camera_id", cameraId},
-        {"serial",    serial},
-        {"message",   reason},
+        {"serial",    maskCredentials(serial)},
+        {"message",   maskCredentials(reason)},
     };
     try { sink(j.dump()); } catch (...) { /* best-effort */ }
 }

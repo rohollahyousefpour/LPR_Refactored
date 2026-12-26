@@ -23,18 +23,44 @@ int main() {
         LPR_CHECK(d.current("g:ABC") == DirectionEstimator::Approaching);
     }
 
-    // A genuinely new pass (after the cooldown elapses) is allowed to fire again.
+    // Still in view after the cooldown: a small reverse or a second approach is the same pass.
+    // Only a plate that shrinks far below its largest size has really driven back out.
     {
         DirectionEstimator::Config cc = cfg; cc.cooldownMs = 1000; cc.trackGapMs = 100000;
         DirectionEstimator d(cc);
-        d.update("g:RE", 30, 100, 1000);
-        d.update("g:RE", 34, 110, 1100);
-        LPR_CHECK(d.update("g:RE", 46, 130, 1200) == DirectionEstimator::Approaching); // first fire
-        LPR_CHECK(d.update("g:RE", 60, 150, 1300) == DirectionEstimator::Unknown);     // same pass: silent
-        // After cooldown the pass resets; a fresh growing run fires once more.
-        d.update("g:RE", 30, 100, 3000);
-        d.update("g:RE", 34, 110, 3100);
-        LPR_CHECK(d.update("g:RE", 46, 130, 3200) == DirectionEstimator::Approaching); // new pass fires
+        d.update("g:RE", 100, 100, 1000);
+        d.update("g:RE", 110, 110, 1100);
+        LPR_CHECK(d.update("g:RE", 150, 130, 1200) == DirectionEstimator::Approaching); // first fire
+        long long t = 3000;                                                            // cooldown over
+        for (double size : {150., 145., 135., 125., 118., 116., 117., 130., 150., 170., 180.})
+            LPR_CHECK(d.update("g:RE", size, 100, t += 200) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.current("g:RE") == DirectionEstimator::Approaching);
+        for (double size : {160., 140., 120., 107.})
+            LPR_CHECK(d.update("g:RE", size, 100, t += 200) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:RE", 100, 100, t += 200) == DirectionEstimator::Receding); // 100/180
+    }
+
+    // Unread for a while with an unchanged size (the car stands, nothing moves): the same pass.
+    {
+        DirectionEstimator d(cfg);
+        d.update("g:WAIT", 100, 100, 1000);
+        d.update("g:WAIT", 110, 100, 1300);
+        LPR_CHECK(d.update("g:WAIT", 150, 100, 1600) == DirectionEstimator::Approaching);
+        long long t = 21000;
+        for (double size : {150., 140., 128., 125., 130., 150.})
+            LPR_CHECK(d.update("g:WAIT", size, 100, t += 300) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.current("g:WAIT") == DirectionEstimator::Approaching);
+    }
+
+    // An exit that was a wrong first guess is corrected once the plate grows beyond its peak.
+    {
+        DirectionEstimator d(cfg);
+        d.update("g:WR", 100, 100, 1000);
+        d.update("g:WR", 90, 100, 1100);
+        LPR_CHECK(d.update("g:WR", 80, 100, 1200) == DirectionEstimator::Receding);
+        LPR_CHECK(d.update("g:WR", 110, 100, 1300) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:WR", 125, 100, 1400) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:WR", 130, 100, 1500) == DirectionEstimator::Approaching);
     }
 
     // One read short of minSightings: only a clear change decides, and a later read may still

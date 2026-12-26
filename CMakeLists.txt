@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(lpr LANGUAGES CXX VERSION 1.0.5)
+project(lpr LANGUAGES CXX VERSION 1.0.6)
 
 # Guard against an accidental 32-bit (x86) toolchain. The dependencies (OpenCV,
 # GStreamer, OpenVINO, TensorRT, ONNX Runtime) are all 64-bit, so an x86 build
@@ -69,12 +69,12 @@ target_include_directories(lpr_core PUBLIC include)
 add_library(lpr_log STATIC src/log/Log.cpp)
 
 # Tiny process-global diagnostic forwarder (camera faults -> messages.module_diag).
-# Depends on nothing but nlohmann_json so it can be linked by any layer without a
+# Depends on nothing but nlohmann_json and lpr_log so it can be linked by any layer without a
 # dependency cycle. lpr_json is an INTERFACE target defined later in this file;
 # referencing it here is fine (same-directory forward reference, as lpr_basler does).
 add_library(lpr_diag STATIC src/net/ModuleDiag.cpp)
 target_include_directories(lpr_diag PUBLIC include)
-target_link_libraries(lpr_diag PUBLIC lpr_json)
+target_link_libraries(lpr_diag PUBLIC lpr_json lpr_log)
 target_link_libraries(lpr_log PUBLIC lpr_util)
 
 option(WITH_VLC "VLC RTSP backend (auto-skips if libvlc missing)" ON)

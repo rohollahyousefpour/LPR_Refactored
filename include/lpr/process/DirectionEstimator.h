@@ -9,7 +9,7 @@
 //
 // Robust to sudden reversals at low fps: the decision needs a sustained net trend over several
 // sightings (first-vs-last averaged), so a brief back-and-forth does not fire; each plate
-// commits a direction once, then a cooldown lets a genuinely new pass be judged afresh.
+// commits a direction once, then a genuinely new pass (after trackGap) is judged afresh.
 #include <deque>
 #include <map>
 #include <string>
@@ -29,7 +29,9 @@ public:
         // in only two frames whose plate went from 97 to 140 px is coming. <= 1 turns it off.
         double earlyGrowthRatio = 1.30;
         long   trackGapMs     = 3000;   // gap since last sighting that starts a fresh track
-        long   cooldownMs     = 8000;   // after a decision, ignore the same plate this long
+        long   cooldownMs     = 8000;   // after an entry was finalized, no reversal to exit this long
+        double reverseShrinkRatio = 0.6;  // still in view, an entry turns into an exit only when
+                                          // the plate shrinks to this part of its largest size
         bool   requireYAgree  = false;  // also require vertical motion to agree
         double minYShiftPx    = 8.0;    // vertical-motion threshold when requireYAgree
         int    window         = 3;      // average first/last N sizes to fight box jitter
@@ -92,7 +94,7 @@ public:
     // Feed one plate sighting; returns the committed direction ONLY on the frame the decision is
     // first made (the transition) - Unknown before that, and Unknown again on every later frame of
     // the same pass - so the caller fires an enter/exit event exactly once per pass (a new pass,
-    // after trackGap/cooldown, can fire again). Use current() for the standing decision when
+    // after trackGap, can fire again). Use current() for the standing decision when
     // annotating the later frames. `key` is a stable identity for the vehicle (plate text,
     // optionally gate-scoped). `sizePx` is the plate's apparent size in pixels (e.g. sqrt(box
     // area)); `yCenterPx` its vertical centre; `tsMs` a monotonic millisecond timestamp.
@@ -119,12 +121,16 @@ private:
         int  reported  = Unknown;   // last direction emitted this pass (refined over sightings)
         int  pendingDir = Unknown;  // direction of the current agreement streak
         int  agree     = 0;         // consecutive images agreeing on pendingDir
-        long long decidedTs = 0;      // when the pass was finalized (drives the cooldown reset)
+        long long decidedTs = 0;      // when the pass was finalized (drives the cooldown)
+        double lastSize = 0.0;      // latest size read
+        double peak    = 0.0;       // largest size this pass
+        int  against   = 0;         // reads in a row that contradict the finalized direction
         bool locked    = false;     // enough movement confirmed the trend -> no more changes
     };
     Config cfg_;
     std::map<std::string, Track> tracks_;
 
+    int    reconsider(Track& t, double sizePx, long long tsMs);
     double avgFirst(const std::deque<double>& d) const;
     double avgLast(const std::deque<double>& d) const;
 };
