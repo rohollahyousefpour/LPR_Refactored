@@ -25,6 +25,9 @@ int main() {
     LPR_CHECK(!samePlateDespiteOcrNoise("65m77594", "55h77595", 2));   // letter, tail differs too
     LPR_CHECK(!samePlateDespiteOcrNoise("65m77594", "77594", 2));      // partial read
 
+    LPR_CHECK(!sameVehicleText("77k84093", "77k80873", 0.90, 2));      // common prefix, another car
+    LPR_CHECK(sameVehicleText("ABC1234", "ABC1235", 0.90, 2));         // not a full plate -> Jaro
+
     PlateProcessorConfig cfg;
     PlateProcessor proc(cfg);
 
@@ -66,8 +69,13 @@ int main() {
     LPR_CHECK(t2.has_value() && t2->text == "47Q27000");
     auto t3 = proct.process(mk("47Q27000", 0.90f, 7));    // consensus unchanged -> suppressed
     LPR_CHECK(!t3.has_value());
-    auto t4 = proct.process(mk("88Q27000", 0.95f, 9));    // a DIFFERENT vehicle -> emits once
+    auto t4 = proct.process(mk("88Q91346", 0.95f, 9));    // a DIFFERENT vehicle -> emits once
     LPR_CHECK(t4.has_value() && t4->trackId == 9);
+    // The tracker may hand a car's id on to the car behind it: a different plate is still a
+    // different vehicle, with its own vote and passId.
+    auto t5 = proct.process(mk("15B63852", 0.95f, 9));
+    LPR_CHECK(t5.has_value() && t5->text == "15B63852" && t5->votes == 1);
+    LPR_CHECK(t4 && t5 && t5->passId != t4->passId);
 
     // Permissive validator accepts anything non-empty.
     PlateProcessorConfig open; open.validator = nullptr;

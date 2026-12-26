@@ -41,6 +41,14 @@ bool samePlateDespiteOcrNoise(const std::string& a, const std::string& b, int ma
     return checkPlate8(a) && checkPlate8(b) && tailSame && digitDiffs <= 1;
 }
 
+bool sameVehicleText(const std::string& a, const std::string& b, double similarity, int maxDigitDiffs) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    if (maxDigitDiffs > 0 && checkPlate8(a) && checkPlate8(b))
+        return samePlateDespiteOcrNoise(a, b, maxDigitDiffs);
+    return jaroWinklerDistance(a, b) >= similarity;
+}
+
 // How much a SINGLE read is worth against another one. Confidence dominates (a 0.90 read is
 // a much weaker claim than a 0.99 one) and size separates reads of similar confidence.
 static double clarity(double confidence, double size) {
@@ -61,9 +69,9 @@ std::string PlateProcessor::weightedConsensus(const std::vector<std::pair<std::s
 }
 
 std::string PlateProcessor::resolveKey(const PlateResult& p, long long nowMs) {
-    if (p.trackId >= 0) return "t:" + std::to_string(p.trackId);
-
-    // Untracked plates: assign to the best-matching existing cluster for this gate, but ONLY if
+    // The vehicle track id is NOT used as identity: the tracker hands a car's id on to the car
+    // following it, and a vote shared by two cars overwrote the first one's plate.
+    // Assign to the best-matching existing cluster for this gate, but ONLY if
     // that cluster is still part of the SAME pass (its last read is within passGapMs). A similar
     // cluster that went quiet longer ago belongs to a car that has left, so we must NOT merge into
     // it (that would either suppress a new car or contaminate it with the old car's text) - we open
@@ -76,10 +84,8 @@ std::string PlateProcessor::resolveKey(const PlateResult& p, long long nowMs) {
         if (cfg_.passGapMs > 0 && nowMs > 0 && kv.second.lastUpdateMs > 0 &&
             nowMs - kv.second.lastUpdateMs > cfg_.passGapMs) continue;   // different pass
         const double s = jaroWinklerDistance(p.text, kv.second.consensus);
-        // Join a cluster on EITHER the Jaro threshold OR the plate-structure rule
-        // (a couple of digit misreads of the same plate); pick the closest such one.
-        const bool qualifies = s >= cfg_.similarityThreshold ||
-                               samePlateDespiteOcrNoise(p.text, kv.second.consensus, cfg_.maxPlateCharDiffs);
+        const bool qualifies = sameVehicleText(p.text, kv.second.consensus,
+                                               cfg_.similarityThreshold, cfg_.maxPlateCharDiffs);
         if (qualifies && s > bestSim) { bestSim = s; bestKey = kv.first; }
     }
     if (!bestKey.empty()) return bestKey;
@@ -109,18 +115,6 @@ std::optional<PlateResult> PlateProcessor::process(PlateResult plate) {
 
     const std::string key = resolveKey(plate, nowMs);
     Track& tr = tracks_[key];
-
-    const bool tracked = plate.trackId >= 0;
-
-    // Reject an outlier reading - but ONLY on the untracked (plate-only) clustering path, where the
-    // key IS text similarity. For tracked plates the key is the vehicle's stable track id, so
-    // consecutive reads of the SAME plate that differ only in a mis-OCR'd digit (e.g. 92m47577 vs
-    // 34m47577) must still count toward that vehicle. Rejecting them here is what starved the vote
-    // and dropped every plate in vehicle mode.
-    if (!tracked && !tr.reads.empty() &&
-        jaroWinklerDistance(plate.text, tr.consensus) < cfg_.similarityThreshold &&
-        !samePlateDespiteOcrNoise(plate.text, tr.consensus, cfg_.maxPlateCharDiffs))
-        return std::nullopt;
 
     // Weight each read by confidence × plate SIZE: the largest (closest) plate has the
     // best resolution, so its reading is the most trustworthy. Size falls back to 1 when

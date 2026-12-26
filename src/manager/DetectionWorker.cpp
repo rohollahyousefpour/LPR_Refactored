@@ -80,8 +80,10 @@ int DetectionWorker::physicalDirection(const Pass& pass) const {
 
 // The pass a trusted read belongs to, created when it is a new vehicle. An OCR variant joins
 // the most similar pass seen recently; after that only the exact same plate does, and only
-// within the window in which the sender would drop it as a repeat. Joining matters: a second
-// passId for one car makes the backend store a second row.
+// within the window in which the sender would drop it as a repeat. Joining matters both ways: a
+// second passId for one car makes the backend store a second row, and one passId for two cars
+// makes it overwrite the first car's row. So only the text decides, never the vehicle track id,
+// which the tracker hands on to a car following closely.
 DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs) {
     const long long variantGap = cfg_.variantWindowMs;
     const long long exactGap   = std::max<long long>(variantGap, cfg_.samePlateWindowMs);
@@ -101,12 +103,9 @@ DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const P
         if (p.text == q.text || p.text == q.lastSentText) sim = 2.0;
         else if (nowMs - q.lastSeenMs <= variantGap) {
             // Against what was sent as well: one far-off misread must not lose the pass.
-            const double jw = std::max(jaroWinklerDistance(q.text, p.text),
-                                       jaroWinklerDistance(q.lastSentText, p.text));
-            if (p.trackId >= 0 && p.trackId == q.trackId) sim = 1.5;   // the tracker says so
-            else if (jw >= cfg_.passPlateSimilarity ||
-                     samePlateDespiteOcrNoise(q.text, p.text, cfg_.passPlateDigitDiffs) ||
-                     samePlateDespiteOcrNoise(q.lastSentText, p.text, cfg_.passPlateDigitDiffs)) sim = jw;
+            for (const std::string* known : { &q.text, &q.lastSentText })
+                if (sameVehicleText(*known, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs))
+                    sim = std::max(sim, jaroWinklerDistance(*known, p.text));
         }
         if (sim > bestSim) { bestSim = sim; match = &q; }
     }
@@ -116,7 +115,6 @@ DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const P
         match->passId = generateUuidV4();
     }
     match->text = p.text;
-    if (p.trackId >= 0) match->trackId = p.trackId;
     match->lastSeenMs = nowMs;
     if (match->lastFrame != framesProcessed_) { match->lastFrame = framesProcessed_; ++match->sightings; }
     return *match;

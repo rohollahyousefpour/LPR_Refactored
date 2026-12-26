@@ -33,6 +33,12 @@ bool checkPlate8(const std::string& s);
 // the letter and at most one leading digit misread (43m55372 / 33h55372).
 bool samePlateDespiteOcrNoise(const std::string& a, const std::string& b, int maxDigitDiffs);
 
+// The one test for "two reads of the same vehicle", shared by the vote and the pass logic. Two
+// complete plates are compared by the structure rule above: Jaro-Winkler rewards the common
+// prefix and scores different cars like 66q83982 / 66q89762 at 0.90. Jaro-Winkler decides only
+// for other texts, or when maxDigitDiffs is 0.
+bool sameVehicleText(const std::string& a, const std::string& b, double similarity, int maxDigitDiffs);
+
 struct PlateProcessorConfig {
     PlateValidator validator = &checkPlate8;  // set to nullptr to accept any non-empty text
     double similarityThreshold = 0.90;        // Jaro-Winkler clustering (AlprPlate used 0.9)
@@ -45,8 +51,8 @@ struct PlateProcessorConfig {
     // Plate-structure merge: two reads of the SAME length whose (single) LETTER
     // slot matches and which differ in at most this many DIGIT positions are the
     // same plate despite OCR noise (e.g. 22b21957 vs 32b31957). Catches digit
-    // misreads a Jaro threshold rejects, WITHOUT merging a different letter or a
-    // clearly different number. 0 disables the rule (Jaro-only clustering).
+    // misreads a Jaro threshold rejects, WITHOUT merging a clearly different number.
+    // 0 disables the rule (Jaro-only clustering). See sameVehicleText().
     int    maxPlateCharDiffs   = 2;
 
     // Below this many reads, a pass EMITS its best single read (confidence first, then

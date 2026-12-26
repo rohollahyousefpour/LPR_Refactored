@@ -71,13 +71,10 @@ public:
         // The EXACT same plate seen again within this window (ms) is still the same pass, so
         // its row is updated rather than duplicated. Matches the sender's resend cooldown.
         long samePlateWindowMs = 60000;
-        // Two consecutive reads at a gate whose plate texts are at least this
-        // Jaro-Winkler similar are treated as the SAME pass (so OCR flicker between
-        // the early announce and the settled correction keeps one passId, and the
-        // backend can merge them instead of inserting a duplicate). A clearly
-        // different plate (below this) starts a new pass.
-        double passPlateSimilarity = 0.85;
-        int    passPlateDigitDiffs = 2;   // see samePlateDespiteOcrNoise()
+        // When are two reads the same vehicle? See sameVehicleText(). Keep both equal to the
+        // plate processor's, so the vote and the pass never disagree.
+        double passPlateSimilarity = 0.90;
+        int    passPlateDigitDiffs = 2;
         // Reads that fail this (partial/garbage OCR) neither start a pass nor count towards a
         // direction. Null => every non-empty read is trusted.
         std::function<bool(const PlateResult&)> trustedRead;
@@ -102,7 +99,10 @@ public:
     // config is all POD, so a concurrent update() on the worker thread only ever sees a
     // benign field-mix, never a torn pointer.
     void setDirectionConfig(const DirectionEstimator::Config& c) { dir_.setConfig(c); cfg_.direction = c; }
-    void setPassWindows(long variantMs, long samePlateMs) { cfg_.variantWindowMs = variantMs; cfg_.samePlateWindowMs = samePlateMs; }
+    void setPassRules(double similarity, int digitDiffs, long variantMs, long samePlateMs) {
+        cfg_.passPlateSimilarity = similarity; cfg_.passPlateDigitDiffs = digitDiffs;
+        cfg_.variantWindowMs = variantMs;      cfg_.samePlateWindowMs = samePlateMs;
+    }
     // Publish detection annotations here so the (continuously-fed) live stream can draw them.
     void setLiveOverlay(LiveOverlay* o) { overlay_ = o; }
     void setPlateFilter(PlateFilter f);                    // bool predicate -> processor
@@ -129,7 +129,6 @@ private:
     struct Pass {
         std::string   passId;
         std::string   text;                 // latest trusted read
-        int           trackId = -1;         // vehicle track id, when tracking is on
         long long     lastSeenMs = 0;
         std::uint64_t lastFrame = 0;        // framesProcessed_ when last seen
         int           sightings = 0;        // frames this pass was seen in

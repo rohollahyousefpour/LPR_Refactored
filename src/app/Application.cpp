@@ -672,7 +672,9 @@ void Application::reapplyLiveSettings() {
     if (processor_) processor_->setConfig(readPlateConfig());
     if (worker_) {
         worker_->setDirectionConfig(readDirectionConfig());
-        worker_->setPassWindows(readPlateConfig().passGapMs, readResendCooldownMs());
+        const PlateProcessorConfig plate = readPlateConfig();
+        worker_->setPassRules(plate.similarityThreshold, plate.maxPlateCharDiffs,
+                              plate.passGapMs, readResendCooldownMs());
     }
     if (sender_)    sender_->setCooldownMs(readResendCooldownMs());
     if (cameras_) {
@@ -830,12 +832,11 @@ void Application::bootstrapFromJson(const json& settingsBody) {
         // All direction-estimator tuning (min sightings/growth, slow-vehicle trend,
         // peak-position fallback, confirm counts) — shared with the live re-apply path.
         dwcfg.direction = readDirectionConfig();
-        // Same-pass plate similarity: OCR flicker within one pass keeps its passId
-        // (so the backend merges early + correction); a clearly different plate starts
-        // a new pass. Reuses the OCR consensus threshold, floored a little lower.
-        dwcfg.passPlateSimilarity      = std::min(0.95, (double)sm.getLpr<float>("plate_similarity").value_or(0.90f) - 0.05);
-        dwcfg.variantWindowMs          = readPlateConfig().passGapMs;
-        dwcfg.passPlateDigitDiffs      = sm.getLpr<int>("plate_max_char_diffs").value_or(dwcfg.passPlateDigitDiffs);
+        // The pass logic uses the plate processor's own identity rule and window.
+        const PlateProcessorConfig plate = readPlateConfig();
+        dwcfg.passPlateSimilarity      = plate.similarityThreshold;
+        dwcfg.passPlateDigitDiffs      = plate.maxPlateCharDiffs;
+        dwcfg.variantWindowMs          = plate.passGapMs;
         // The sender drops a repeat of the same plate inside this window, so a repeat must
         // stay the same pass; as a new pass its direction correction would add a second row.
         dwcfg.samePlateWindowMs        = readResendCooldownMs();

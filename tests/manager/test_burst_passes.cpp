@@ -20,7 +20,7 @@ using namespace lpr;
 
 namespace {
 struct Read { long ms; float w, h; const char* text; float conf; };
-const std::vector<Read> kReads = {
+const std::vector<Read> kEvening = {
     {1000, 156, 38, "16n24986", 0.97866f},
     {1300, 189, 47, "16n24986", 0.99573f},
     {2300, 195, 46, "16n24986", 0.972976f},
@@ -122,25 +122,40 @@ const std::vector<Read> kReads = {
     {5696400, 287, 72, "88n81926", 0.999975f},
 };
 
-class ReplayRecognizer : public IPlateRecognizer {
-public:
-    std::atomic<long long> now{0};
-    std::size_t next = 0;
-    std::vector<PlateResult> recognize(const cv::Mat&, const std::string& gate, long) override {
-        const Read& r = kReads[next++];
-        now = r.ms;
-        PlateResult p;
-        p.text = r.text; p.confidence = r.conf; p.gate = gate;
-        p.box = cv::RotatedRect(cv::Point2f(600, 400), cv::Size2f(r.w, r.h), 0);
-        return { p };
-    }
+// Cars following each other closely in vehicle mode, where the tracker keeps ONE id for all of
+// them. 1.0.4 as first built put them all into one pass and overwrote the previous car's row.
+const std::vector<Read> kFollowing = {
+    {1000, 92, 29, "11k57483", 0.996f}, {1300, 105, 32, "15k57483", 0.9996f}, {1600, 123, 37, "15k57483", 0.9998f},
+    {3500, 128, 34, "77m94093", 0.989f}, {3800, 147, 43, "77m94093", 0.9998f}, {4100, 190, 56, "77m94093", 0.9999f},
+    {6000, 145, 38, "52d43793", 0.957f}, {6300, 240, 58, "52d43793", 0.917f}, {6600, 252, 65, "52d43793", 0.9997f},
+    {7800, 184, 47, "34k74003", 0.9987f}, {8100, 247, 65, "34k74003", 0.9999f},
+    // The next car is further away: smaller plate, but not a sign that 34k74003 is leaving.
+    {9900, 155, 47, "87h07283", 0.963f}, {10200, 200, 58, "87h07283", 0.9999f},
+    {11200, 154, 45, "52k77503", 0.9999f}, {11500, 207, 59, "52k77503", 0.9999f},
 };
 
 struct Row { std::string passId, text; int direction, votes; };   // what the backend ends up storing
-} // namespace
 
-int main() {
-    ReplayRecognizer rec;
+class ReplayRecognizer : public IPlateRecognizer {
+public:
+    ReplayRecognizer(const std::vector<Read>& reads, int trackId) : reads_(reads), trackId_(trackId) {}
+    std::atomic<long long> now{0};
+    std::size_t next = 0;
+    std::vector<PlateResult> recognize(const cv::Mat&, const std::string& gate, long) override {
+        const Read& r = reads_[next++];
+        now = r.ms;
+        PlateResult p;
+        p.text = r.text; p.confidence = r.conf; p.gate = gate; p.trackId = trackId_;
+        p.box = cv::RotatedRect(cv::Point2f(600, 400), cv::Size2f(r.w, r.h), 0);
+        return { p };
+    }
+private:
+    const std::vector<Read>& reads_;
+    int trackId_;
+};
+
+std::vector<Row> replay(const std::vector<Read>& reads, int trackId) {
+    ReplayRecognizer rec(reads, trackId);
     PlateProcessorConfig pc;
     pc.minConfidence = 0.65f; pc.passGapMs = 12000; pc.trackTtlMs = 12000;
     PlateProcessor processor(pc);
@@ -150,7 +165,7 @@ int main() {
     cfg.trustedRead = [&](const PlateResult& p) { return processor.accepts(p); };
     cfg.clockMs     = [&] { return rec.now.load(); };
 
-    auto frames = std::make_shared<FrameQueue>(kReads.size());
+    auto frames = std::make_shared<FrameQueue>(reads.size());
     DetectionWorker worker(frames, rec, cfg);
     worker.setPlateProcessor(processor.asProcessor());
     std::vector<Row> rows;
@@ -164,23 +179,29 @@ int main() {
         LPR_CHECK(!it.forceSend);                     // a correction must have a row to correct
         rows.push_back({it.plate.passId, it.plate.text, it.plate.direction, it.plate.votes});
     });
-    for (std::size_t i = 0; i < kReads.size(); ++i) {
+    for (std::size_t i = 0; i < reads.size(); ++i) {
         FrameItem f; f.image = cv::Mat::zeros(8, 8, CV_8UC3); f.gate = "1";
         frames->push(std::move(f));
     }
     worker.start();
-    for (int i = 0; i < 2000 && worker.framesProcessed() < kReads.size(); ++i)
+    for (int i = 0; i < 2000 && worker.framesProcessed() < reads.size(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     worker.stop();
 
     for (const Row& r : rows) std::cout << "row " << r.text << " " << r.direction << "\n";
+    return rows;
+}
 
-    auto expect = [&](const std::string& text, int direction) {
-        int n = 0;
-        for (const Row& r : rows) if (r.text == text) { ++n; LPR_CHECK(r.direction == direction); }
-        if (n != 1) std::cerr << "expected one row for " << text << ", got " << n << "\n";
-        LPR_CHECK(n == 1);
-    };
+void expectRow(const std::vector<Row>& rows, const std::string& text, int direction) {
+    int n = 0;
+    for (const Row& r : rows) if (r.text == text) { ++n; LPR_CHECK(r.direction == direction); }
+    if (n != 1) std::cerr << "expected one row for " << text << ", got " << n << "\n";
+    LPR_CHECK(n == 1);
+}
+
+void checkEvening(int trackId) {
+    const std::vector<Row> rows = replay(kEvening, trackId);
+    auto expect = [&](const std::string& text, int direction) { expectRow(rows, text, direction); };
     LPR_CHECK(rows.size() == 19);          // one row per car
     // Growing plates seen only in bursts: used to stay unknown.
     expect("69k84326", 1);
@@ -198,6 +219,22 @@ int main() {
     // Already right in 1.0.3 / genuinely shrinking.
     expect("15i36646", 1);
     expect("85m22922", 2);
+}
+} // namespace
+
+int main() {
+    checkEvening(-1);     // plate-only mode
+    checkEvening(7);      // vehicle mode with a tracker that never lets go of an id
+
+    const std::vector<Row> rows = replay(kFollowing, 7);
+    LPR_CHECK(rows.size() == 6);
+    expectRow(rows, "15k57483", 1);
+    expectRow(rows, "77m94093", 1);
+    expectRow(rows, "52d43793", 1);
+    expectRow(rows, "34k74003", 0);
+    expectRow(rows, "87h07283", 0);
+    expectRow(rows, "52k77503", 0);
+
     if (LPR_TEST_RESULT() == 0) std::cout << "burst_passes: OK\n";
     return LPR_TEST_RESULT();
 }
