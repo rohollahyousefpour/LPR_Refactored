@@ -52,15 +52,29 @@ int main() {
         LPR_CHECK(d.current("g:WAIT") == DirectionEstimator::Approaching);
     }
 
-    // An exit that was a wrong first guess is corrected once the plate grows beyond its peak.
+    // An exit that was a wrong first guess, or a car that rolled back and drives in after all, is
+    // corrected once the plate has clearly grown again on two reads in a row.
     {
         DirectionEstimator d(cfg);
         d.update("g:WR", 100, 100, 1000);
         d.update("g:WR", 90, 100, 1100);
         LPR_CHECK(d.update("g:WR", 80, 100, 1200) == DirectionEstimator::Receding);
         LPR_CHECK(d.update("g:WR", 110, 100, 1300) == DirectionEstimator::Unknown);
-        LPR_CHECK(d.update("g:WR", 125, 100, 1400) == DirectionEstimator::Unknown);
-        LPR_CHECK(d.update("g:WR", 130, 100, 1500) == DirectionEstimator::Approaching);
+        LPR_CHECK(d.update("g:WR", 85, 100, 1350) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:WR", 110, 100, 1400) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:WR", 112, 100, 1500) == DirectionEstimator::Approaching);
+    }
+
+    // Two reads leave the direction open. The same plate coming back later, first a little smaller,
+    // is measured afresh and not taken for a car driving away.
+    {
+        DirectionEstimator d(cfg);
+        d.update("g:BACK", 82, 100, 1000);
+        d.update("g:BACK", 91, 100, 1300);
+        LPR_CHECK(d.current("g:BACK") == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BACK", 70, 100, 43000) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BACK", 82, 100, 43300) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BACK", 97, 100, 43600) == DirectionEstimator::Approaching);
     }
 
     // One read short of minSightings: only a clear change decides, and a later read may still

@@ -88,6 +88,23 @@ static int sameCharacters(const std::string& a, const std::string& b) {
     return same;
 }
 
+// The car whose plate box was at this place and of this size at most half a second ago. No other
+// car can be there that soon, whatever is read now.
+DetectionWorker::Pass* DetectionWorker::stillThere(std::list<Pass>& passes, const PlateResult& p,
+                                                   long long nowMs) {
+    constexpr long long kMaxGapMs = 500;
+    const double width = std::max(p.box.size.width, p.box.size.height);
+    Pass* latest = nullptr;
+    for (Pass& q : passes) {
+        if (nowMs - q.boxMs > kMaxGapMs || q.boxSize <= 0.0) continue;
+        const double ratio = plateSize(p) / q.boxSize;
+        const cv::Point2f move = p.box.center - q.boxCenter;
+        if (ratio < 0.85 || ratio > 1.20 || std::hypot(move.x, move.y) > 0.75 * width) continue;
+        if (!latest || q.boxMs > latest->boxMs) latest = &q;
+    }
+    return latest;
+}
+
 // A read whose text matches no pass may still be the car seen a moment ago: the first reads of a
 // far plate and the last one at the frame edge are often wrong in more places than
 // sameVehicleText() allows, and each such misread became a row of its own without a direction.
@@ -181,6 +198,7 @@ bool DetectionWorker::variantFits(const Pass& pass, const PlateResult& p, long l
 // nullptr: a weak read that is ignored for now, see holdWeakRead().
 DetectionWorker::Pass* DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs,
                                                  bool alone) {
+    constexpr long long kNotInViewMs = 3000;
     const long long variantGap = cfg_.variantWindowMs;
     const long long exactGap   = std::max<long long>(variantGap, cfg_.samePlateWindowMs);
     std::list<Pass>& passes = passes_[gate];
@@ -193,24 +211,48 @@ DetectionWorker::Pass* DetectionWorker::passFor(const std::string& gate, const P
     }
 
     Pass* match = nullptr;
-    double bestSim = -1.0;
-    for (Pass& q : passes) {
-        double sim = -1.0;
-        if (p.text == q.text || p.text == q.lastSentText) sim = 2.0;
-        else if (nowMs - q.lastSeenMs <= variantGap && variantFits(q, p, nowMs)) {
+    for (Pass& q : passes)
+        if ((p.text == q.text || p.text == q.lastSentText) && (!match || q.lastSeenMs > match->lastSeenMs)) match = &q;
+
+    // Some plates (tilted, dirty, a taxi's letter) are misread in many places again and again, so
+    // the place comes before the likeness to a car seen earlier. Even before the same text, when
+    // that was read some time ago: a car that comes back must not be split over two passes.
+    bool stray = false;
+    if (alone && cfg_.passPlateDigitDiffs > 0)
+        if (Pass* q = stillThere(passes, p, nowMs);
+            q && q != match && (!match || (q->sightings > 2 && nowMs - match->lastSeenMs > kNotInViewMs))) {
+            const int same = sameCharacters(p.text, q->text);
+            // A clear, clearly different text that comes back is another car after all.
+            const bool other = same < 6 && p.confidence >= 0.97f && q->texts.count(p.text) > 0;
+            if (same >= 4 && !other) {
+                match = q;
+                stray = q->sightings > 2 &&
+                        !sameVehicleText(q->text, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs);
+                if (stray)
+                    LOGI() << "DetectionWorker[" << gate << "]: '" << p.text << "' joined to the pass of '"
+                           << q->text << "' (still there)";
+            }
+        }
+
+    if (!match) {
+        double bestSim = -1.0;
+        for (Pass& q : passes) {
+            if (nowMs - q.lastSeenMs > variantGap || !variantFits(q, p, nowMs)) continue;
             // Against what was sent as well: one far-off misread must not lose the pass.
             for (const std::string* known : { &q.text, &q.lastSentText })
                 if (sameVehicleText(*known, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs))
-                    sim = std::max(sim, jaroWinklerDistance(*known, p.text));
+                    if (const double sim = jaroWinklerDistance(*known, p.text); sim > bestSim) {
+                        bestSim = sim; match = &q;
+                    }
         }
-        if (sim > bestSim) { bestSim = sim; match = &q; }
     }
-    bool stray = false;
+    bool sure = true;                       // the box may vouch for the next read, see stillThere()
     if (!match && alone && (match = continuedPass(passes, p, nowMs))) {
         // Keep an established pass's own text, so a second read of the new text is not taken for
         // the same car as well.
         stray = match->sightings > 2;
         match->strayJoined = match->strayJoined || stray;
+        sure = !stray;
         LOGI() << "DetectionWorker[" << gate << "]: '" << p.text << "' joined to the pass of '"
                << match->text << "' (same place, size " << std::lround(match->lastSize) << " -> "
                << std::lround(plateSize(p)) << ")";
@@ -229,6 +271,8 @@ DetectionWorker::Pass* DetectionWorker::passFor(const std::string& gate, const P
     match->lastSeenMs = nowMs;
     match->lastSize   = plateSize(p);
     match->lastCenter = p.box.center;
+    if (sure) match->setBox(p, match->lastSize, nowMs);
+    match->count(p.text);
     if (match->lastFrame != framesProcessed_) { match->lastFrame = framesProcessed_; ++match->sightings; }
     return match;
 }
@@ -239,7 +283,7 @@ void DetectionWorker::releasePending(Pass& pass, int direction) {
     pass.emittedEarly = true;
     pass.lastSentDir  = direction;
     pass.lastSentText = pass.pendingItem.plate.text;
-    emitPlate(std::move(pass.pendingItem));
+    emitPlate(pass, std::move(pass.pendingItem), pass.uncertain());
     pass.pendingItem = PlateItem{};
 }
 
@@ -285,7 +329,27 @@ void DetectionWorker::updateDirection(const std::string& gate, Pass& pass, const
     }
 }
 
-void DetectionWorker::emitPlate(PlateItem&& out) {
+// Update a row that keeps its text: its direction or the "uncertain" mark changed.
+void DetectionWorker::correctRow(Pass& pass, PlateItem&& corr, bool uncertain) {
+    corr.plate           = pass.lastSent;
+    corr.plate.votes     = pass.reads;
+    corr.plate.direction = std::max(0, pass.lastSentDir);
+    corr.forceSend       = true;
+    emitPlate(pass, std::move(corr), uncertain);
+}
+
+void DetectionWorker::settleTwoReads(const std::string& gate, long long nowMs) {
+    constexpr long long kGoneMs = 1500;
+    for (Pass& q : passes_[gate]) {
+        if (q.twoReads.image.empty() || nowMs - q.lastSeenMs < kGoneMs) continue;
+        if (q.emittedEarly && q.uncertain(true)) correctRow(q, std::move(q.twoReads), true);
+        q.twoReads = PlateItem{};
+    }
+}
+
+void DetectionWorker::emitPlate(Pass& pass, PlateItem&& out, bool uncertain) {
+    out.plate.uncertain = uncertain;
+    pass.lastSent = out.plate;
     ++platesEmitted_;
     if (sink_) sink_(std::move(out));
 }
@@ -450,6 +514,7 @@ void DetectionWorker::process(FrameItem& item) {
     // plate size changes across sightings (low, plate-facing camera). One sighting per pass and
     // frame: the largest box, when the same plate was found twice.
     const long long nowMs = cfg_.clockMs ? cfg_.clockMs() : nowSteadyMs();
+    settleTwoReads(item.gate, nowMs);
     std::vector<Pass*> passOf(results.size(), nullptr);
     std::map<Pass*, const PlateResult*> largest;
     const bool alone = std::count_if(results.begin(), results.end(),
@@ -457,8 +522,15 @@ void DetectionWorker::process(FrameItem& item) {
     for (std::size_t i = 0; i < results.size(); ++i) {
         PlateResult& r = results[i];
         r.timestamp = nowMs;                          // the processor's gaps are in milliseconds
-        if (!trusted(r)) continue;
+        if (!trusted(r)) {
+            if (Pass* q = stillThere(passes_[item.gate], r, nowMs)) q->setBox(r, plateSize(r), nowMs);
+            continue;
+        }
         passOf[i] = passFor(item.gate, r, nowMs, alone);
+        LOGI() << "DetectionWorker[" << item.gate << "]: read '" << r.text << "' (" << r.confidence << ") t="
+               << nowMs << " at " << std::lround(r.box.center.x) << "," << std::lround(r.box.center.y)
+               << " size " << std::lround(plateSize(r)) << " pass "
+               << (passOf[i] ? passOf[i]->passId.substr(0, 6) : std::string("-"));
         if (!passOf[i]) continue;
         r.passId = passOf[i]->passId;                 // the vote follows the pass
         const PlateResult*& best = largest[passOf[i]];
@@ -491,6 +563,12 @@ void DetectionWorker::process(FrameItem& item) {
             processor_ ? processor_(std::move(p))
                        : std::optional<PlateResult>(std::move(p));
         const int phys = cfg_.directionEnable ? physicalDirection(pass) : 0;
+        pass.twoReads = PlateItem{};
+        if (pass.reads == 2 && pass.agreeing < 2) {
+            pass.twoReads.image     = evidence;
+            pass.twoReads.gate      = item.gate;
+            pass.twoReads.timestamp = item.timestamp;
+        }
 
         // A held first announce goes out once the direction settles or the hold window elapses.
         if (pass.pendingEarly) {
@@ -503,17 +581,14 @@ void DetectionWorker::process(FrameItem& item) {
             // The processor dropped this read as a repeat. That is exactly the frame on which an
             // already announced pass tends to get its settled direction, so correct the row here.
             // The text is the one already sent, not this frame's raw (possibly wrong) read.
-            if (pass.emittedEarly && phys != 0 && phys != pass.lastSentDir) {
+            const bool turned = phys != 0 && phys != pass.lastSentDir;
+            if (pass.emittedEarly && (turned || pass.uncertain() != pass.lastSent.uncertain)) {
                 PlateItem corr;
                 corr.image           = evidence;
                 corr.gate            = item.gate;
                 corr.timestamp       = item.timestamp;
-                corr.plate.text      = pass.lastSentText;
-                corr.plate.passId    = pass.passId;
-                corr.plate.direction = phys;
-                corr.forceSend       = true;
-                pass.lastSentDir     = phys;
-                emitPlate(std::move(corr));
+                if (turned) pass.lastSentDir = phys;
+                correctRow(pass, std::move(corr), pass.uncertain());
             }
             continue;
         }
@@ -541,13 +616,13 @@ void DetectionWorker::process(FrameItem& item) {
             pass.emittedEarly = true;
             pass.lastSentDir  = phys;
             pass.lastSentText = out.plate.text;
-            emitPlate(std::move(out));
+            emitPlate(pass, std::move(out), pass.uncertain());
         } else if ((phys != 0 && phys != pass.lastSentDir) || out.plate.text != pass.lastSentText) {
             if (phys != 0) pass.lastSentDir = phys;
             out.plate.direction = std::max(0, pass.lastSentDir);
             out.forceSend     = true;                 // bypass the per-plate cooldown
             pass.lastSentText = out.plate.text;       // votes let the backend keep the best text
-            emitPlate(std::move(out));
+            emitPlate(pass, std::move(out), pass.uncertain());
         }
     }
 }

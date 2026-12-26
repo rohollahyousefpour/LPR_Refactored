@@ -42,6 +42,11 @@ int main() {
     LPR_CHECK(j["messageBody"]["cars"][0]["plate"]["plate"] == "12A34567");
     LPR_CHECK(j["messageBody"]["cars"][0]["plate"]["track_id"] == 7);
     LPR_CHECK(j["messageBody"].contains("full_image"));
+    // the "uncertain" mark: a boolean at car level, always present
+    LPR_CHECK(j["messageBody"]["cars"][0]["uncertain"] == false);
+    PlateItem unsure = mkPlate("12A34567", "3", 7);
+    unsure.plate.uncertain = true;
+    LPR_CHECK(json::parse(sender.buildMessage(unsure))["messageBody"]["cars"][0]["uncertain"] == true);
 
     // ---- async send + durable publish ----
     sender.start();

@@ -32,6 +32,8 @@ public:
         long   cooldownMs     = 8000;   // after an entry was finalized, no reversal to exit this long
         double reverseShrinkRatio = 0.6;  // still in view, an entry turns into an exit only when
                                           // the plate shrinks to this part of its largest size
+        double reverseGrowthRatio = 1.25; // and an exit into an entry when it grows to this much
+                                          // of its smallest size
         bool   requireYAgree  = false;  // also require vertical motion to agree
         double minYShiftPx    = 8.0;    // vertical-motion threshold when requireYAgree
         int    window         = 3;      // average first/last N sizes to fight box jitter
@@ -124,6 +126,7 @@ private:
         long long decidedTs = 0;      // when the pass was finalized (drives the cooldown)
         double lastSize = 0.0;      // latest size read
         double peak    = 0.0;       // largest size this pass
+        double low     = 0.0;       // smallest size since the direction was finalized
         int  against   = 0;         // reads in a row that contradict the finalized direction
         bool locked    = false;     // enough movement confirmed the trend -> no more changes
     };

@@ -120,6 +120,7 @@ std::string PlateSender::buildMessage(const PlateItem& item) const {
         // highest-vote send for a pass, so a later, more-voted correction wins
         // regardless of the order the persist tasks run in.
         {"vote_count", p.votes},
+        {"uncertain", p.uncertain},      // no two reads of this pass agree
         {"vehicle_class", {{"class", nullptr}, {"conf", 0}}},
         {"vehicle_type",  {{"class", nullptr}, {"conf", 0}}},
         {"vision_speed", 0.0},

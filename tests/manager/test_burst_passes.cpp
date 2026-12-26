@@ -229,7 +229,32 @@ const std::vector<Read> kCovered = {
     {6400, 223, 59, "69k08261", 0.986f}, {6600, 230, 60, "69k08261", 0.99f},
 };
 
-struct Row { std::string passId, text; int direction, votes; };   // what the backend ends up storing
+// A taxi waits at the barrier and its letter is misread now and then, with other places wrong as
+// well; later it rolls back and even its unusable reads show that it is still there (real
+// patterns, plates changed). It used to get a second row each time.
+const std::vector<Read> kTaxi = {
+    {1000, 223, 58, "17t44372", 0.986f}, {1250, 224, 57, "17t44372", 0.999f}, {1500, 262, 58, "17t34372", 0.922f},
+    {1750, 251, 66, "17t44372", 0.998f}, {2000, 240, 67, "17b34372", 0.946f}, {2250, 252, 73, "17t44372", 0.917f},
+    {2500, 278, 72, "17t44372", 0.986f}, {2750, 279, 70, "17b34372", 0.972f}, {3000, 278, 74, "17b44372", 0.986f},
+    {3250, 292, 73, "17b44373", 0.919f}, {3500, 298, 78, "17t44373", 0.98f}, {3750, 294, 71, "17b44372", 0.984f},
+    {4000, 321, 75, "17t44372", 0.999f}, {4250, 314, 69, "17t44372", 0.992f}, {4500, 301, 70, "17t44372", 0.999f},
+    {80000, 324, 70, "17b44373", 0.986f}, {80250, 307, 70, "17b44373", 0.888f}, {80500, 291, 76, "17b44373", 0.858f},
+    {80750, 287, 74, "12b44378", 0.994f}, {81000, 287, 66, "12s44372", 0.904f}, {81250, 321, 69, "22b4447", 0.97f},
+    {81500, 309, 70, "12b4437", 0.859f}, {81750, 322, 69, "22b44478", 0.964f}, {82000, 300, 69, "12b44478", 0.908f},
+    {82250, 269, 63, "22s34378", 0.814f}, {82500, 238, 65, "47b34372", 0.775f}, {82750, 262, 61, "17b44373", 0.927f},
+};
+
+// Reads of one car each. Tilted plate: no two reads agree. Then a pair of different reads and
+// nothing more, a first misread that is settled by the third read, and a single read.
+const std::vector<Read> kUncertain = {
+    {1000, 154, 45, "64w83376", 0.889f}, {1250, 147, 42, "64w83266", 0.847f}, {1500, 170, 43, "69w83316", 0.755f},
+    {1750, 167, 48, "61w83476", 0.761f}, {2000, 182, 50, "69w83475", 0.741f},
+    {60000, 150, 45, "35k57482", 0.9f}, {60300, 160, 47, "35k57432", 0.9f},
+    {120000, 150, 45, "42n98026", 0.9f}, {120300, 160, 47, "42n98020", 0.9f}, {120600, 170, 49, "42n98026", 0.9f},
+    {180000, 150, 45, "88n81926", 0.99f},
+};
+
+struct Row { std::string passId, text; int direction, votes; bool uncertain; };   // what the backend ends up storing
 
 class ReplayRecognizer : public IPlateRecognizer {
 public:
@@ -269,12 +294,13 @@ std::vector<Row> replay(const std::vector<Read>& reads, int trackId, float sideS
     worker.setPlateSink([&](PlateItem&& it) {
         for (Row& r : rows)
             if (r.passId == it.plate.passId) {
-                if (it.plate.votes >= r.votes) { r.text = it.plate.text; r.votes = it.plate.votes; }
+                LPR_CHECK(it.plate.votes >= r.votes);
+                r.text = it.plate.text; r.votes = it.plate.votes; r.uncertain = it.plate.uncertain;
                 r.direction = it.plate.direction;
                 return;
             }
         LPR_CHECK(!it.forceSend);                     // a correction must have a row to correct
-        rows.push_back({it.plate.passId, it.plate.text, it.plate.direction, it.plate.votes});
+        rows.push_back({it.plate.passId, it.plate.text, it.plate.direction, it.plate.votes, it.plate.uncertain});
     });
     for (std::size_t i = 0; i < reads.size(); ++i) {
         FrameItem f; f.image = cv::Mat::zeros(8, 8, CV_8UC3); f.gate = "1";
@@ -349,6 +375,16 @@ void checkMisreads() {
     rows = replay(kCovered, -1);
     LPR_CHECK(rows.size() == 1);
     expectRow(rows, "69k08261", 1);
+
+    rows = replay(kTaxi, -1);
+    LPR_CHECK(rows.size() == 2);                  // in, and more than a minute later back out
+    expectRow(rows, "17t44372", 1);
+    expectRow(rows, "17b44373", 2);
+
+    rows = replay(kUncertain, -1);
+    LPR_CHECK(rows.size() == 4);
+    for (const Row& r : rows)
+        LPR_CHECK(r.uncertain == (r.text.substr(2, 1) == "w" || r.text.substr(0, 3) == "35k"));
 
     rows = replay(kFirstReads, -1);
     LPR_CHECK(rows.size() == 3);

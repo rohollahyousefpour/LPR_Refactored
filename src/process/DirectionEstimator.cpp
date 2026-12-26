@@ -46,20 +46,22 @@ bool DirectionEstimator::isLocked(const std::string& key) const {
 // cooldown or a pause of some seconds, so a car waiting at the barrier that rolled back a little
 // was turned from entry into exit. Now only a movement larger than the pass so far reverses the
 // decision, on two reads in a row: it becomes an exit when, after the cooldown, the plate has
-// shrunk far below its largest size, and an entry as soon as it has clearly grown beyond it.
+// shrunk far below its largest size, and an entry as soon as it has clearly grown again from its
+// smallest one (a car that rolled back and drives in after all).
 int DirectionEstimator::reconsider(Track& t, double sizePx, long long tsMs) {
     if (sizePx <= 0) return Unknown;
     const bool against = t.reported == Approaching
         ? sizePx <= cfg_.reverseShrinkRatio * t.peak && tsMs - t.decidedTs > cfg_.cooldownMs
-        : sizePx >= cfg_.minGrowthRatio * t.peak;
+        : sizePx >= cfg_.reverseGrowthRatio * t.low;
     if (!against) {
         t.against = 0;
-        if (t.reported == Approaching) t.peak = std::max(t.peak, sizePx);
+        t.peak = std::max(t.peak, sizePx);
+        t.low  = std::min(t.low, sizePx);
         return Unknown;
     }
     if (++t.against < 2) return Unknown;
     t.reported  = t.reported == Approaching ? Receding : Approaching;
-    t.peak      = sizePx;
+    t.peak = t.low = sizePx;
     t.against   = 0;
     t.decidedTs = tsMs;
     return t.reported;
@@ -87,8 +89,9 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
         else t.lastInterval = gap;   // first gap (or in-cadence) -> learn it, don't reset
     }
     // Same size as before the pause: the car stood there, unread because the plate was covered
-    // or because nothing moved, and it is still the same pass.
-    if (reset && t.lastSize > 0 && sizePx >= 0.75 * t.lastSize && sizePx <= 1.35 * t.lastSize) reset = false;
+    // or because nothing moved, and it is still the same pass. Only once its direction is final:
+    // before that, a plate coming back a little smaller would look like a car driving away.
+    if (reset && t.locked && t.lastSize > 0 && sizePx >= 0.75 * t.lastSize && sizePx <= 1.35 * t.lastSize) reset = false;
     if (reset) t = Track{};
     t.lastTs = tsMs;
     if (sizePx > 0) t.lastSize = sizePx;
@@ -196,7 +199,7 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
     if (dir == t.pendingDir) ++t.agree; else { t.pendingDir = dir; t.agree = 1; }
     if (t.agree >= cfg_.confirmAgreeing) {
         // A confirmed streak wins and locks.
-        t.locked = true; t.decidedTs = tsMs;
+        t.locked = true; t.decidedTs = tsMs; t.low = sizePx;
         if (dir != t.reported) { t.reported = dir; return dir; }
         return Unknown;
     }
@@ -204,7 +207,7 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
         // Backstop cap: finalize on the already-reported STANDING decision if one exists —
         // a single late outlier that never formed a streak must NOT win. Only adopt the
         // current dir if nothing was ever reported this pass.
-        t.locked = true; t.decidedTs = tsMs;
+        t.locked = true; t.decidedTs = tsMs; t.low = sizePx;
         if (t.reported != Unknown) return Unknown;
         t.reported = dir; return dir;
     }

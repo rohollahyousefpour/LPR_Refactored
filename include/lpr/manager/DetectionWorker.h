@@ -21,10 +21,12 @@
 #include "lpr/detect/PlateItem.h"
 #include "lpr/process/DirectionEstimator.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -141,6 +143,24 @@ private:
         int           pendingSince = 0;
         double        lastSize = 0.0;       // plate size (px) and centre of the latest read
         cv::Point2f   lastCenter;
+        long long     boxMs = 0;            // latest plate box that was surely this car's, also
+        double        boxSize = 0.0;        // when its text was not usable; see stillThere()
+        cv::Point2f   boxCenter;
+        std::map<std::string, int> texts;   // counted reads by text
+        int           reads = 0;
+        int           agreeing = 0;         // reads of the most frequent text
+        PlateResult   lastSent;             // what the row holds now, sent again when only its
+                                            // direction or the "uncertain" mark changes
+        PlateItem     twoReads;             // picture of a car whose only two reads differ, until it
+                                            // is clear that no third one follows
+
+        // No two reads agree. Two reads alone are judged only once the car is gone: a first
+        // misread is common and the third read mostly settles it.
+        bool uncertain(bool gone = false) const { return agreeing < 2 && reads >= (gone ? 2 : 3); }
+        void count(const std::string& t) { ++reads; agreeing = std::max(agreeing, ++texts[t]); }
+        void setBox(const PlateResult& p, double size, long long nowMs) {
+            boxMs = nowMs; boxSize = size; boxCenter = p.box.center;
+        }
         std::string   weakText;             // unrelated weak read at this car's place, on hold
         bool          strayJoined = false;  // one far-off misread was joined by position
     };
@@ -151,11 +171,14 @@ private:
     Pass* passFor(const std::string& gate, const PlateResult& p, long long nowMs, bool alone);
     bool  holdWeakRead(std::list<Pass>& passes, const PlateResult& p, long long nowMs) const;
     bool  variantFits(const Pass& pass, const PlateResult& p, long long nowMs) const;
+    Pass* stillThere(std::list<Pass>& passes, const PlateResult& p, long long nowMs);
     Pass* continuedPass(std::list<Pass>& passes, const PlateResult& p, long long nowMs);
     void  updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs);
     int   physicalDirection(const Pass& pass) const;   // trend only -> 0/1/2
     void  releasePending(Pass& pass, int direction);
-    void  emitPlate(PlateItem&& out);                  // sink + platesEmitted_ counter
+    void  correctRow(Pass& pass, PlateItem&& corr, bool uncertain);   // same text
+    void  settleTwoReads(const std::string& gate, long long nowMs);
+    void  emitPlate(Pass& pass, PlateItem&& out, bool uncertain);             // sink + platesEmitted_ counter
 
     std::unordered_map<std::string, std::list<Pass>> passes_;   // by gate; stable addresses
 
