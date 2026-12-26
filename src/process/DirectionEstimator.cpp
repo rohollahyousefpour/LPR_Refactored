@@ -75,11 +75,16 @@ int DirectionEstimator::update(const std::string& key, double sizePx, double yCe
         constexpr size_t kMaxSamples = 600;
         if (t.sizes.size() > kMaxSamples) { t.sizes.pop_front(); t.ys.pop_front(); }
     }
-    if ((int)t.sizes.size() < cfg_.minSightings) return Unknown;
+    const bool early = (int)t.sizes.size() < cfg_.minSightings;
+    if (early && (cfg_.earlyGrowthRatio <= 1.0 || t.sizes.size() < 2 ||
+                  (int)t.sizes.size() < cfg_.minSightings - 1)) return Unknown;
 
     const double s0 = avgFirst(t.sizes), s1 = avgLast(t.sizes);
     if (s0 <= 0) return Unknown;
     const double ratio = s1 / s0;
+    // One read short of the normal rules: only a change far beyond box jitter decides.
+    if (early && ratio < cfg_.earlyGrowthRatio &&
+        ratio * cfg_.earlyGrowthRatio * std::max(1.0, cfg_.recedingBias) > 1.0) return Unknown;
 
     // A Receding (exit) call must clear a HIGHER bar than Approaching (recedingBias >= 1):
     // the shrink ratio, the slow-path net delta and the peak offset are all scaled up, so

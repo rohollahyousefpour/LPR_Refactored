@@ -69,6 +69,8 @@ std::string PlateProcessor::weightedConsensus(const std::vector<std::pair<std::s
 }
 
 std::string PlateProcessor::resolveKey(const PlateResult& p, long long nowMs) {
+    // DetectionWorker already decided which pass this read belongs to; vote within that pass.
+    if (!p.passId.empty()) return "p:" + p.passId;
     // The vehicle track id is NOT used as identity: the tracker hands a car's id on to the car
     // following it, and a vote shared by two cars overwrote the first one's plate.
     // Assign to the best-matching existing cluster for this gate, but ONLY if

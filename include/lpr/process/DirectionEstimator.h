@@ -25,6 +25,9 @@ public:
     struct Config {
         int    minSightings   = 3;      // need >= this many reads before deciding
         double minGrowthRatio = 1.15;   // last/first plate-size ratio that counts as a trend
+        // One read short of minSightings, this much stronger a ratio decides already: a car seen
+        // in only two frames whose plate went from 97 to 140 px is coming. <= 1 turns it off.
+        double earlyGrowthRatio = 1.30;
         long   trackGapMs     = 3000;   // gap since last sighting that starts a fresh track
         long   cooldownMs     = 8000;   // after a decision, ignore the same plate this long
         bool   requireYAgree  = false;  // also require vertical motion to agree

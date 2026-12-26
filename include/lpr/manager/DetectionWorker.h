@@ -139,12 +139,16 @@ private:
         bool          pendingEarly = false;
         PlateItem     pendingItem;
         int           pendingSince = 0;
+        double        lastSize = 0.0;       // plate size (px) and centre of the latest read
+        cv::Point2f   lastCenter;
+        bool          strayJoined = false;  // one far-off misread was joined by position
     };
 
     // Direction delivery. All touched only on the worker thread.
     static long long nowSteadyMs();
     bool  trusted(const PlateResult& p) const;
-    Pass& passFor(const std::string& gate, const PlateResult& p, long long nowMs);
+    Pass& passFor(const std::string& gate, const PlateResult& p, long long nowMs, bool alone);
+    Pass* continuedPass(std::list<Pass>& passes, const PlateResult& p, long long nowMs);
     void  updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs);
     int   physicalDirection(const Pass& pass) const;   // trend only -> 0/1/2
     void  releasePending(Pass& pass, int direction);

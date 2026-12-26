@@ -134,11 +134,39 @@ const std::vector<Read> kFollowing = {
     {11200, 154, 45, "52k77503", 0.9999f}, {11500, 207, 59, "52k77503", 0.9999f},
 };
 
+// Misreads that differ from the car's plate in more places than sameVehicleText() allows (real
+// patterns, plates changed). Each used to add a row without a direction.
+const std::vector<Read> kMisreads = {
+    // First read of a far plate: letter and last digit.
+    {1000, 163, 36, "42s42246", 0.77f}, {1250, 191, 38, "42k42242", 0.97f}, {1500, 206, 45, "46k42242", 0.94f},
+    {1700, 175, 40, "47k42242", 0.91f}, {1900, 173, 48, "47k42242", 0.89f}, {2100, 195, 46, "47k42242", 0.999f},
+    {2300, 205, 55, "47k42242", 0.999f}, {2500, 221, 56, "47k42242", 0.999f},
+    // First two reads: three digits.
+    {60000, 115, 37, "23m11333", 0.87f}, {60400, 148, 47, "23m13333", 0.87f}, {60600, 143, 46, "23m18838", 0.99f},
+    {60800, 145, 47, "23m18838", 0.999f}, {61000, 151, 50, "23m18838", 0.999f}, {61200, 189, 62, "23m18838", 0.92f},
+    // Last read, at the frame edge: four characters.
+    {120000, 250, 77, "66m55458", 0.999f}, {120200, 259, 80, "66m55458", 0.999f}, {120400, 280, 89, "66m55458", 0.999f},
+    {120600, 298, 97, "66m55458", 0.99f}, {120800, 298, 100, "66m55458", 0.91f}, {121000, 363, 105, "66p88488", 0.89f},
+};
+
+// Cars that must keep their own row although the next plate is read within a second.
+const std::vector<Read> kNotMisreads = {
+    // Five characters agree, but the plate behind is further away.
+    {1000, 250, 77, "66m55458", 0.999f}, {1200, 300, 90, "66m55458", 0.999f},
+    {1700, 140, 44, "66m78868", 0.999f}, {1900, 200, 60, "66m78868", 0.999f},
+    // Same size, unrelated number.
+    {60000, 215, 54, "35k57482", 0.999f}, {60500, 210, 54, "46j97592", 0.999f},
+    // Similar number and size, but the text comes back: another car, only its first read is lost.
+    {120000, 200, 50, "23m18838", 0.999f}, {120200, 202, 50, "23m18838", 0.999f}, {120400, 204, 50, "23m18838", 0.999f},
+    {120600, 206, 50, "23p13338", 0.999f}, {120800, 208, 50, "23p13338", 0.999f}, {121000, 210, 50, "23p13338", 0.999f},
+};
+
 struct Row { std::string passId, text; int direction, votes; };   // what the backend ends up storing
 
 class ReplayRecognizer : public IPlateRecognizer {
 public:
-    ReplayRecognizer(const std::vector<Read>& reads, int trackId) : reads_(reads), trackId_(trackId) {}
+    ReplayRecognizer(const std::vector<Read>& reads, int trackId, float sideStep)
+        : reads_(reads), trackId_(trackId), sideStep_(sideStep) {}
     std::atomic<long long> now{0};
     std::size_t next = 0;
     std::vector<PlateResult> recognize(const cv::Mat&, const std::string& gate, long) override {
@@ -146,16 +174,17 @@ public:
         now = r.ms;
         PlateResult p;
         p.text = r.text; p.confidence = r.conf; p.gate = gate; p.trackId = trackId_;
-        p.box = cv::RotatedRect(cv::Point2f(600, 400), cv::Size2f(r.w, r.h), 0);
+        p.box = cv::RotatedRect(cv::Point2f(600 + sideStep_ * (next % 2), 400), cv::Size2f(r.w, r.h), 0);
         return { p };
     }
 private:
     const std::vector<Read>& reads_;
     int trackId_;
+    float sideStep_;               // every other read is this far to the side
 };
 
-std::vector<Row> replay(const std::vector<Read>& reads, int trackId) {
-    ReplayRecognizer rec(reads, trackId);
+std::vector<Row> replay(const std::vector<Read>& reads, int trackId, float sideStep = 0.0f) {
+    ReplayRecognizer rec(reads, trackId, sideStep);
     PlateProcessorConfig pc;
     pc.minConfidence = 0.65f; pc.passGapMs = 12000; pc.trackTtlMs = 12000;
     PlateProcessor processor(pc);
@@ -220,6 +249,26 @@ void checkEvening(int trackId) {
     expect("15i36646", 1);
     expect("85m22922", 2);
 }
+
+void checkMisreads() {
+    std::vector<Row> rows = replay(kMisreads, -1);
+    LPR_CHECK(rows.size() == 3);
+    expectRow(rows, "47k42242", 1);
+    expectRow(rows, "23m18838", 1);
+    expectRow(rows, "66m55458", 1);
+
+    rows = replay(kNotMisreads, -1);
+    LPR_CHECK(rows.size() == 6);
+    for (const char* t : {"66m55458", "66m78868", "35k57482", "46j97592", "23m18838", "23p13338"}) {
+        int n = 0;
+        for (const Row& r : rows) n += r.text == t;
+        LPR_CHECK(n == 1);
+    }
+
+    // The same reads one plate-width and a half apart (a car in the next lane) stay apart.
+    rows = replay(kMisreads, -1, 700.0f);
+    LPR_CHECK(rows.size() > 3);
+}
 } // namespace
 
 int main() {
@@ -231,9 +280,12 @@ int main() {
     expectRow(rows, "15k57483", 1);
     expectRow(rows, "77m94093", 1);
     expectRow(rows, "52d43793", 1);
-    expectRow(rows, "34k74003", 0);
+    // Two reads only: enough when the plate clearly grew (+36%, +33%), not for +27%.
+    expectRow(rows, "34k74003", 1);
     expectRow(rows, "87h07283", 0);
-    expectRow(rows, "52k77503", 0);
+    expectRow(rows, "52k77503", 1);
+
+    checkMisreads();
 
     if (LPR_TEST_RESULT() == 0) std::cout << "burst_passes: OK\n";
     return LPR_TEST_RESULT();

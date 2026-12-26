@@ -78,13 +78,54 @@ int DetectionWorker::physicalDirection(const Pass& pass) const {
     return 0;
 }
 
+static double plateSize(const PlateResult& p) {
+    return std::sqrt(std::max(0.0f, p.box.size.width * p.box.size.height));
+}
+
+// A read whose text matches no pass may still be the car seen a moment ago: the first reads of a
+// far plate and the last one at the frame edge are often wrong in more places than
+// sameVehicleText() allows, and each such misread became a row of its own without a direction.
+// It is the same car when it is the next read at the gate, within a second, at the same place and
+// with a size that carries on from the last one, and most characters agree. A following car fails
+// this: its plate is further away, so clearly smaller, and its number is unrelated.
+DetectionWorker::Pass* DetectionWorker::continuedPass(std::list<Pass>& passes, const PlateResult& p,
+                                                      long long nowMs) {
+    constexpr long long kMaxGapMs = 1000;
+    constexpr int       kThinPass = 2;       // reads up to which a pass may itself be the misread
+    if (cfg_.passPlateDigitDiffs <= 0 || !checkPlate8(p.text)) return nullptr;   // 0 = joining is off
+    Pass* last = nullptr;
+    for (Pass& q : passes)
+        if (!last || q.lastSeenMs > last->lastSeenMs ||
+            (q.lastSeenMs == last->lastSeenMs && q.lastFrame > last->lastFrame)) last = &q;
+    if (!last || last->lastFrame == framesProcessed_ || nowMs - last->lastSeenMs > kMaxGapMs) return nullptr;
+    if (!checkPlate8(last->text)) return nullptr;
+
+    const bool thin = last->sightings <= kThinPass;
+    // On an established pass only a single stray read is joined, never a text that comes back.
+    if (!thin && last->strayJoined) return nullptr;
+    int same = 0;
+    for (std::size_t i = 0; i < p.text.size(); ++i) same += p.text[i] == last->text[i];
+    if (same < (thin ? 5 : 4)) return nullptr;
+
+    const double size = plateSize(p);
+    if (size <= 0.0 || last->lastSize <= 0.0) return nullptr;
+    const double ratio = size / last->lastSize;
+    // Behind a car that is leaving, the next plate is the bigger one.
+    if (ratio < 0.85 || ratio > (physicalDirection(*last) == 2 ? 1.10 : 1.35)) return nullptr;
+    const cv::Point2f move = p.box.center - last->lastCenter;
+    const double width = std::max(p.box.size.width, p.box.size.height);
+    if (std::hypot(move.x, move.y) > 1.5 * width) return nullptr;   // e.g. a car in the next lane
+    return last;
+}
+
 // The pass a trusted read belongs to, created when it is a new vehicle. An OCR variant joins
 // the most similar pass seen recently; after that only the exact same plate does, and only
 // within the window in which the sender would drop it as a repeat. Joining matters both ways: a
 // second passId for one car makes the backend store a second row, and one passId for two cars
 // makes it overwrite the first car's row. So only the text decides, never the vehicle track id,
 // which the tracker hands on to a car following closely.
-DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs) {
+DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const PlateResult& p, long long nowMs,
+                                                 bool alone) {
     const long long variantGap = cfg_.variantWindowMs;
     const long long exactGap   = std::max<long long>(variantGap, cfg_.samePlateWindowMs);
     std::list<Pass>& passes = passes_[gate];
@@ -109,13 +150,25 @@ DetectionWorker::Pass& DetectionWorker::passFor(const std::string& gate, const P
         }
         if (sim > bestSim) { bestSim = sim; match = &q; }
     }
+    bool stray = false;
+    if (!match && alone && (match = continuedPass(passes, p, nowMs))) {
+        // Keep an established pass's own text, so a second read of the new text is not taken for
+        // the same car as well.
+        stray = match->sightings > 2;
+        match->strayJoined = match->strayJoined || stray;
+        LOGI() << "DetectionWorker[" << gate << "]: '" << p.text << "' joined to the pass of '"
+               << match->text << "' (same place, size " << std::lround(match->lastSize) << " -> "
+               << std::lround(plateSize(p)) << ")";
+    }
     if (!match) {
         passes.emplace_back();
         match = &passes.back();
         match->passId = generateUuidV4();
     }
-    match->text = p.text;
+    if (!stray) match->text = p.text;
     match->lastSeenMs = nowMs;
+    match->lastSize   = plateSize(p);
+    match->lastCenter = p.box.center;
     if (match->lastFrame != framesProcessed_) { match->lastFrame = framesProcessed_; ++match->sightings; }
     return *match;
 }
@@ -132,7 +185,7 @@ void DetectionWorker::releasePending(Pass& pass, int direction) {
 
 // Feed one sighting to the pass's own size history and log the enter/exit when it is decided.
 void DetectionWorker::updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs) {
-    const double size = std::sqrt(std::max(0.0f, p.box.size.width * p.box.size.height));
+    const double size = plateSize(p);
     if (size <= 0.0) return;
     const int event = dir_.update(pass.passId, size, p.box.center.y, nowMs);
     if (event == DirectionEstimator::Unknown) return;   // non-Unknown on announce/correction
@@ -339,11 +392,14 @@ void DetectionWorker::process(FrameItem& item) {
     const long long nowMs = cfg_.clockMs ? cfg_.clockMs() : nowSteadyMs();
     std::vector<Pass*> passOf(results.size(), nullptr);
     std::map<Pass*, const PlateResult*> largest;
+    const bool alone = std::count_if(results.begin(), results.end(),
+                                     [this](const PlateResult& r) { return trusted(r); }) == 1;
     for (std::size_t i = 0; i < results.size(); ++i) {
         PlateResult& r = results[i];
         r.timestamp = nowMs;                          // the processor's gaps are in milliseconds
         if (!trusted(r)) continue;
-        passOf[i] = &passFor(item.gate, r, nowMs);
+        passOf[i] = &passFor(item.gate, r, nowMs, alone);
+        r.passId = passOf[i]->passId;                 // the vote follows the pass
         const PlateResult*& best = largest[passOf[i]];
         if (!best || r.box.size.area() > best->box.size.area()) best = &r;
     }

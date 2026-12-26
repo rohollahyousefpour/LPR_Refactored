@@ -4,7 +4,7 @@
 using lpr::DirectionEstimator;
 
 int main() {
-    DirectionEstimator::Config cfg;
+    DirectionEstimator::Config cfg; cfg.earlyGrowthRatio = 0;
     cfg.minSightings = 3; cfg.minGrowthRatio = 1.15; cfg.window = 1;
     cfg.trackGapMs = 3000; cfg.cooldownMs = 8000;
     cfg.confirmSightings = 3;   // most cases: finalize as soon as the trend is clear
@@ -35,6 +35,23 @@ int main() {
         d.update("g:RE", 30, 100, 3000);
         d.update("g:RE", 34, 110, 3100);
         LPR_CHECK(d.update("g:RE", 46, 130, 3200) == DirectionEstimator::Approaching); // new pass fires
+    }
+
+    // One read short of minSightings: only a clear change decides, and a later read may still
+    // correct it. (The other cases here switch this off to test the normal rules alone.)
+    {
+        DirectionEstimator::Config ec;                       // the defaults: 3 reads, 1.30
+        DirectionEstimator d(ec);
+        d.update("in", 97, 100, 1000);
+        LPR_CHECK(d.update("in", 140, 100, 1300) == DirectionEstimator::Approaching);
+        d.update("out", 140, 100, 1000);
+        LPR_CHECK(d.update("out", 97, 100, 1300) == DirectionEstimator::Receding);
+        d.update("jitter", 101, 100, 1000);
+        LPR_CHECK(d.update("jitter", 118, 100, 1300) == DirectionEstimator::Unknown);
+        ec.minSightings = 5;                                 // stricter setting: not at 2 of 5
+        DirectionEstimator strict(ec);
+        strict.update("in", 97, 100, 1000);
+        LPR_CHECK(strict.update("in", 140, 100, 1300) == DirectionEstimator::Unknown);
     }
 
     // Receding plate (sizes shrink) -> EXIT.
@@ -74,7 +91,7 @@ int main() {
     // With the DEFAULT smoothing window (3), the decision must still land at min_sightings (3),
     // not later — the first/last windows are capped to half the history so they don't overlap.
     {
-        DirectionEstimator::Config dc;   // defaults: minSightings=3, window=3, growth=1.15
+        DirectionEstimator::Config dc; dc.earlyGrowthRatio = 0;   // defaults: minSightings=3, window=3, growth=1.15
         DirectionEstimator d(dc);
         LPR_CHECK(d.update("g:DEF", 30, 100, 1000) == DirectionEstimator::Unknown);
         LPR_CHECK(d.update("g:DEF", 38, 110, 1100) == DirectionEstimator::Unknown);
@@ -225,7 +242,7 @@ int main() {
     {
         DirectionEstimator d{DirectionEstimator::Config{}};
         LPR_CHECK(d.update("g:BURST", 77, 100, 1300) == DirectionEstimator::Unknown);
-        LPR_CHECK(d.update("g:BURST", 112, 100, 1600) == DirectionEstimator::Unknown);
+        LPR_CHECK(d.update("g:BURST", 90, 100, 1600) == DirectionEstimator::Unknown);
         LPR_CHECK(d.update("g:BURST", 110, 100, 3300) == DirectionEstimator::Approaching);
         d.update("g:BURST", 131, 100, 3600);
         d.update("g:BURST", 144, 100, 5300);
