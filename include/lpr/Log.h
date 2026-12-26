@@ -20,6 +20,11 @@ const char* toString(Level lvl);
 // "rtsp://***@host/x"). Logger::write applies it to every line, whatever its level.
 std::string maskCredentials(const std::string& text);
 
+// Hide secrets written as a value: the reader's token in the reply subject, of which the first 4
+// characters stay ("response.token.abcd***"), and the text of a JSON field whose name contains
+// "token" (same), "password" or "secret" (hidden whole). Logger::write applies it to every line.
+std::string maskSecrets(const std::string& text);
+
 class Logger {
 public:
     static Logger& instance();

@@ -22,3 +22,12 @@ if(TARGET lpr_capture)
   target_link_libraries(test_source_stop PRIVATE lpr_capture)
   add_test(NAME source_stop COMMAND test_source_stop)
 endif()
+
+# Decoder setting of the GStreamer source (no camera needed).
+if(TARGET lpr_capture AND "LPR_WITH_GSTREAMER" IN_LIST LPR_CAP_DEFS)
+  add_executable(test_decoder_low_delay test_decoder_low_delay.cpp)
+  target_link_libraries(test_decoder_low_delay PRIVATE lpr_capture)
+  # Next to lpr.exe, where the GStreamer plugins are bundled.
+  set_target_properties(test_decoder_low_delay PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME decoder_low_delay COMMAND test_decoder_low_delay)
+endif()

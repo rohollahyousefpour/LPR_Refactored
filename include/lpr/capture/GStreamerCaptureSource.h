@@ -15,6 +15,12 @@
 
 namespace lpr {
 
+// Let a hardware H.264 decoder give out each frame as it arrives. A stream that does not say it
+// has no reordered frames (many cameras do not) is otherwise held back until the next keyframe:
+// all frames of ~2 s came at once and nearly all of them were dropped. The order stays right with
+// B-frames too. Returns false, changing nothing, for a decoder without this setting.
+bool setLowDelayOutput(GstElement* decoder);
+
 class GStreamerCaptureSource : public CaptureSource {
 public:
     GStreamerCaptureSource();

@@ -69,6 +69,16 @@ GstElement* makeDecoder(const char* hw, const char* sw1, const char* sw2) {
 }
 } // namespace
 
+bool setLowDelayOutput(GstElement* decoder) {
+    GParamSpec* spec = g_object_class_find_property(G_OBJECT_GET_CLASS(decoder), "compliance");
+    if (!spec || !G_IS_PARAM_SPEC_ENUM(spec)) return false;
+    // By name: "normal" is not enough, it still waits for the keyframe on such a stream.
+    const GEnumValue* v = g_enum_get_value_by_nick(G_PARAM_SPEC_ENUM(spec)->enum_class, "flexible");
+    if (!v) return false;
+    g_object_set(decoder, "compliance", v->value, nullptr);
+    return true;
+}
+
 GStreamerCaptureSource::GStreamerCaptureSource() {
     static std::once_flag pluginPathOnce;
     std::call_once(pluginPathOnce, setupBundledPluginPath);   // must precede gst_init
@@ -230,6 +240,9 @@ void GStreamerCaptureSource::onPadAdded(GstElement* /*src*/, GstPad* newPad, gpo
     gst_caps_unref(caps);
 
     if (!depay || !parse || !decoder) { LOGE() << "GStreamer: failed to create decode elements for " << enc; return; }
+    const bool lowDelay = setLowDelayOutput(decoder);
+    LOGI() << "GStreamer: decoder " << GST_OBJECT_NAME(gst_element_get_factory(decoder))
+           << ", compliance " << (lowDelay ? "flexible (frames come out as they arrive)" : "not available (decoder default)");
 
     GstElement* queue = gst_element_factory_make("queue", nullptr);
     // Decoded frames: keep at most 2 and drop the OLDEST when full, so a slow consumer can

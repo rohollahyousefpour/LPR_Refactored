@@ -82,6 +82,12 @@ static double plateSize(const PlateResult& p) {
     return std::sqrt(std::max(0.0f, p.box.size.width * p.box.size.height));
 }
 
+static int sameCharacters(const std::string& a, const std::string& b) {
+    int same = 0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) same += a[i] == b[i];
+    return same;
+}
+
 // A read whose text matches no pass may still be the car seen a moment ago: the first reads of a
 // far plate and the last one at the frame edge are often wrong in more places than
 // sameVehicleText() allows, and each such misread became a row of its own without a direction.
@@ -92,6 +98,7 @@ DetectionWorker::Pass* DetectionWorker::continuedPass(std::list<Pass>& passes, c
                                                       long long nowMs) {
     constexpr long long kMaxGapMs = 1000;
     constexpr int       kThinPass = 2;       // reads up to which a pass may itself be the misread
+    constexpr long long kNextReadMs = 700;   // no other car can be at the same place that soon
     if (cfg_.passPlateDigitDiffs <= 0 || !checkPlate8(p.text)) return nullptr;   // 0 = joining is off
     Pass* last = nullptr;
     for (Pass& q : passes)
@@ -103,9 +110,8 @@ DetectionWorker::Pass* DetectionWorker::continuedPass(std::list<Pass>& passes, c
     const bool thin = last->sightings <= kThinPass;
     // On an established pass only a single stray read is joined, never a text that comes back.
     if (!thin && last->strayJoined) return nullptr;
-    int same = 0;
-    for (std::size_t i = 0; i < p.text.size(); ++i) same += p.text[i] == last->text[i];
-    if (same < (thin ? 5 : 4)) return nullptr;
+    const int same = sameCharacters(p.text, last->text);
+    if (same < (!thin ? 4 : nowMs - last->lastSeenMs <= kNextReadMs ? 3 : 5)) return nullptr;
 
     const double size = plateSize(p);
     if (size <= 0.0 || last->lastSize <= 0.0) return nullptr;
@@ -120,23 +126,50 @@ DetectionWorker::Pass* DetectionWorker::continuedPass(std::list<Pass>& passes, c
 
 // Something in front of a plate (the barrier arm) can turn it into a complete but unrelated
 // number, read with low confidence. Where a car read several times was seen a moment ago, such a
-// read starts a new row only when it is read a second time.
+// read starts a new row only when it is read a second time. A weak read that resembles the car's
+// own number is left out even after a longer pause, and each time: a car waiting half covered is
+// misread in a new way every time, while another car with such a number is soon read clearly.
 bool DetectionWorker::holdWeakRead(std::list<Pass>& passes, const PlateResult& p, long long nowMs) const {
     constexpr long long kMaxGapMs = 1500;
     constexpr float     kWeak     = 0.92f;
     if (p.confidence >= kWeak) return false;
     for (Pass& q : passes) {
-        if (q.sightings < 3 || nowMs - q.lastSeenMs > kMaxGapMs) continue;
+        const long long gap = nowMs - q.lastSeenMs;
+        if (q.sightings < 3 || gap > std::max<long long>(kMaxGapMs, cfg_.variantWindowMs)) continue;
         const double ratio = plateSize(p) / std::max(1.0, q.lastSize);   // a car behind is smaller
         if (ratio < 0.75 || ratio > 1.35) continue;
         const cv::Point2f move = p.box.center - q.lastCenter;
         if (std::hypot(move.x, move.y) > 1.5 * std::max(p.box.size.width, p.box.size.height)) continue;
+        if (sameCharacters(p.text, q.text) >= 5) return true;
+        if (gap > kMaxGapMs) continue;
         if (!q.weakText.empty() &&
             sameVehicleText(q.weakText, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs)) return false;
         q.weakText = p.text;
         return true;
     }
     return false;
+}
+
+// Cars with numbers one or two digits apart do follow each other. A text that differs from the
+// pass's own is a misread of that car only while the plate carries on from where it was: from one
+// read to the next its size never halves, after a pause a car that waited still has about the
+// same size while the next one starts far away, and after a longer pause two wrong digits are
+// too many. An extra row is the smaller harm: joining two cars overwrites the first one's row.
+bool DetectionWorker::variantFits(const Pass& pass, const PlateResult& p, long long nowMs) const {
+    constexpr long long kSteadyMs = 1500, kLongMs = 3000;
+    const cv::Point2f move = p.box.center - pass.lastCenter;
+    if (pass.lastFrame == framesProcessed_ &&                      // two plates in one picture
+        std::hypot(move.x, move.y) > 0.5 * std::max(p.box.size.width, p.box.size.height)) return false;
+    const long long gap = nowMs - pass.lastSeenMs;
+    const double size = plateSize(p);
+    if (size > 0.0 && pass.lastSize > 0.0) {
+        const double ratio = size / pass.lastSize;
+        if (gap <= kSteadyMs ? ratio < 0.55 : ratio < 0.70 || ratio > 1.60) return false;
+    }
+    if (gap <= kLongMs) return true;
+    const int digits = std::min(cfg_.passPlateDigitDiffs, 1);
+    return sameVehicleText(pass.text, p.text, cfg_.passPlateSimilarity, digits) ||
+           sameVehicleText(pass.lastSentText, p.text, cfg_.passPlateSimilarity, digits);
 }
 
 // The pass a trusted read belongs to, created when it is a new vehicle. An OCR variant joins
@@ -164,7 +197,7 @@ DetectionWorker::Pass* DetectionWorker::passFor(const std::string& gate, const P
     for (Pass& q : passes) {
         double sim = -1.0;
         if (p.text == q.text || p.text == q.lastSentText) sim = 2.0;
-        else if (nowMs - q.lastSeenMs <= variantGap) {
+        else if (nowMs - q.lastSeenMs <= variantGap && variantFits(q, p, nowMs)) {
             // Against what was sent as well: one far-off misread must not lose the pass.
             for (const std::string* known : { &q.text, &q.lastSentText })
                 if (sameVehicleText(*known, p.text, cfg_.passPlateSimilarity, cfg_.passPlateDigitDiffs))

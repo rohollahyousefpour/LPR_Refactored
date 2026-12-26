@@ -45,6 +45,40 @@ std::string maskCredentials(const std::string& text) {
     return out.append(text, pos, std::string::npos);
 }
 
+std::string maskSecrets(const std::string& text) {
+    std::string out = text;
+    // Hides out[begin, end) but its first `keep` characters (all of it when it is not longer),
+    // returns the position after it.
+    auto hide = [&out](std::size_t begin, std::size_t end, std::size_t keep) {
+        if (end - begin <= keep) keep = 0;
+        out.replace(begin + keep, end - begin - keep, "***");
+        return begin + keep + 3;
+    };
+    static const std::string kSubject = "response.token.";
+    for (std::size_t p = 0; (p = out.find(kSubject, p)) != std::string::npos;) {
+        p += kSubject.size();
+        const std::size_t end = std::min(out.find_first_of(" \t\r\n\"'<>,;)}]", p), out.size());
+        if (end > p) p = hide(p, end, 4);
+    }
+    for (const std::string word : { "token", "password", "secret" }) {
+        for (std::size_t p = 0; (p = out.find(word, p)) != std::string::npos;) {
+            p += word.size();
+            // Only  word..." : "value"  - the name's closing quote, a colon, then a text value.
+            std::size_t q = out.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", p);
+            if (q == std::string::npos || out[q] != '"') continue;
+            q = out.find_first_not_of(" \t\r\n", q + 1);
+            if (q == std::string::npos || out[q] != ':') continue;
+            q = out.find_first_not_of(" \t\r\n", q + 1);
+            if (q == std::string::npos || out[q] != '"') continue;
+            const std::size_t begin = ++q;
+            while (q < out.size() && out[q] != '"') q += out[q] == '\\' ? 2 : 1;
+            q = std::min(q, out.size());
+            if (q > begin) p = hide(begin, q, word == "token" ? 4 : 0);
+        }
+    }
+    return out;
+}
+
 Logger& Logger::instance() {
     static Logger inst;
     return inst;
@@ -139,7 +173,7 @@ bool Logger::isEnabled(Level lvl) const {
 }
 
 void Logger::write(Level lvl, const std::string& rawMessage) {
-    const std::string message = maskCredentials(rawMessage);
+    const std::string message = maskSecrets(maskCredentials(rawMessage));
     const std::string ts  = formatLocalTime("%Y-%m-%d %H:%M:%S");
     const std::string iso = formatLocalTime("%Y-%m-%dT%H:%M:%S");   // ISO-ish, for the live stream
     const std::string day = formatLocalTime("%Y-%m-%d");

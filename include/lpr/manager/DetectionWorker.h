@@ -150,6 +150,7 @@ private:
     bool  trusted(const PlateResult& p) const;
     Pass* passFor(const std::string& gate, const PlateResult& p, long long nowMs, bool alone);
     bool  holdWeakRead(std::list<Pass>& passes, const PlateResult& p, long long nowMs) const;
+    bool  variantFits(const Pass& pass, const PlateResult& p, long long nowMs) const;
     Pass* continuedPass(std::list<Pass>& passes, const PlateResult& p, long long nowMs);
     void  updateDirection(const std::string& gate, Pass& pass, const PlateResult& p, long long nowMs);
     int   physicalDirection(const Pass& pass) const;   // trend only -> 0/1/2

@@ -19,6 +19,14 @@ int main() {
     LPR_CHECK(maskCredentials("nats://127.0.0.1:4222 mail a@b") == "nats://127.0.0.1:4222 mail a@b");
     LPR_CHECK(maskCredentials("") == "");
 
+    using lpr::maskSecrets;
+    LPR_CHECK(maskSecrets("subscribed to response.token.abcdef123") == "subscribed to response.token.abcd***");
+    LPR_CHECK(maskSecrets("received subject='response.token.abcdef123' bytes=37") == "received subject='response.token.abcd***' bytes=37");
+    LPR_CHECK(maskSecrets("response.token.ab") == "response.token.***");
+    LPR_CHECK(maskSecrets(R"({"token":"abcdef123","camera_password" : "p\"wxyz","n":1})") == R"({"token":"abcd***","camera_password" : "***","n":1})");
+    LPR_CHECK(maskSecrets(R"(cut {"auth_token":"abcdef)") == R"(cut {"auth_token":"abcd***)");
+    LPR_CHECK(maskSecrets("no token (AUTH_TOKEN); response.1 token: 5") == "no token (AUTH_TOKEN); response.1 token: 5");
+
     const auto dir = std::filesystem::temp_directory_path() / "lpr_test_log_mask";
     std::filesystem::remove_all(dir);
     std::string forwarded;
@@ -26,12 +34,16 @@ int main() {
     lpr::Logger::instance().init("mask", dir.string());
     LOGD() << "dump rtsp://user:secret@10.0.0.1/main";
     LOGE() << "error rtsp://user:secret@10.0.0.1/main";
+    LOGI() << "NatsTransport: subscribed to response.token.abcdSECRETTOKEN";
     lpr::Logger::instance().setSink(nullptr);
     std::stringstream file;
     for (const auto& e : std::filesystem::directory_iterator(dir)) file << std::ifstream(e.path()).rdbuf();
     LPR_CHECK(file.str().find("10.0.0.1") != std::string::npos);
     LPR_CHECK(file.str().find("secret") == std::string::npos);
     LPR_CHECK(forwarded.find("secret") == std::string::npos);
+    LPR_CHECK(file.str().find("response.token.abcd***") != std::string::npos);
+    LPR_CHECK(file.str().find("SECRETTOKEN") == std::string::npos);
+    LPR_CHECK(forwarded.find("SECRETTOKEN") == std::string::npos);
 
     if (LPR_TEST_RESULT() == 0) std::cout << "log_mask: OK\n";
     return LPR_TEST_RESULT();
