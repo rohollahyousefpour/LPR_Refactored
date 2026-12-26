@@ -33,7 +33,7 @@ Emitted by `PlateSender` once per accepted plate (per-gate:plate cooldown applie
         },
         "ocr_accuracy": 0.0,                      // confidence 0..1
         "vote_count": 0,                          // reads behind this text; the highest wins per track_id
-        "uncertain": false,                       // optional; true = no two reads of this pass agree
+        "uncertain": false,                       // optional; true = no two reads of this pass agree, or only one read
         "vehicle_class": { "class": null, "conf": 0 },
         "vehicle_type":  { "class": null, "conf": 0 },
         "meta_data": {}
@@ -43,8 +43,11 @@ Emitted by `PlateSender` once per accepted plate (per-gate:plate cooldown applie
 }
 ```
 Notes: `box` is the vehicle box when car detection is on, else the plate's bounding box.
-`uncertain` is an optional boolean; when it is missing it means `false`. The same `track_id` is sent
-again when only this mark or the direction changes.
+`uncertain` is an optional boolean; when it is missing it means `false`. `true` means the text is a guess:
+no two reads of the pass agree, or there is only one complete read. After one read, or two that differ,
+the mark is sent once the car has been unread for 3 s, with the next processed frame. It goes back to
+`false` when a later read agrees with an earlier one. The same `track_id` is sent again when only this
+mark or the direction changes.
 `vehicle_class`/`vehicle_type` are placeholders (the original Iran-specific fields are left generic).
 
 ---

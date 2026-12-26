@@ -151,12 +151,12 @@ private:
         int           agreeing = 0;         // reads of the most frequent text
         PlateResult   lastSent;             // what the row holds now, sent again when only its
                                             // direction or the "uncertain" mark changes
-        PlateItem     twoReads;             // picture of a car whose only two reads differ, until it
-                                            // is clear that no third one follows
+        PlateItem     fewReads;             // picture of a car with a single read, or two that
+                                            // differ, until it is clear that no other follows
 
-        // No two reads agree. Two reads alone are judged only once the car is gone: a first
-        // misread is common and the third read mostly settles it.
-        bool uncertain(bool gone = false) const { return agreeing < 2 && reads >= (gone ? 2 : 3); }
+        // No two reads agree. One or two reads alone are judged only once the car is gone: the
+        // next read mostly settles it.
+        bool uncertain(bool gone = false) const { return agreeing < 2 && reads >= (gone ? 1 : 3); }
         void count(const std::string& t) { ++reads; agreeing = std::max(agreeing, ++texts[t]); }
         void setBox(const PlateResult& p, double size, long long nowMs) {
             boxMs = nowMs; boxSize = size; boxCenter = p.box.center;
@@ -177,7 +177,7 @@ private:
     int   physicalDirection(const Pass& pass) const;   // trend only -> 0/1/2
     void  releasePending(Pass& pass, int direction);
     void  correctRow(Pass& pass, PlateItem&& corr, bool uncertain);   // same text
-    void  settleTwoReads(const std::string& gate, long long nowMs);
+    void  settleGone(const std::string& gate, long long nowMs);
     void  emitPlate(Pass& pass, PlateItem&& out, bool uncertain);             // sink + platesEmitted_ counter
 
     std::unordered_map<std::string, std::list<Pass>> passes_;   // by gate; stable addresses

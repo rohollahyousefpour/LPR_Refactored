@@ -9,6 +9,7 @@
 #include "lpr/process/PlateProcessor.h"
 #include "../lpr_check.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -244,14 +245,34 @@ const std::vector<Read> kTaxi = {
     {82250, 269, 63, "22s34378", 0.814f}, {82500, 238, 65, "47b34372", 0.775f}, {82750, 262, 61, "17b44373", 0.927f},
 };
 
+// A car stands unread for 19 seconds; the first read after that is one digit off (real pattern,
+// plates changed). It used to open a row that nothing corrected, because the next reads went to
+// the car's first row. With a clear misread a second row is unavoidable, but it gets the right text.
+const std::vector<Read> kStanding = {
+    {1000, 166, 44, "49k66473", 0.997f}, {1250, 183, 50, "49k66473", 0.997f}, {1500, 209, 59, "49k66473", 0.999f},
+    {1750, 285, 65, "49k66473", 0.847f},
+    {21000, 224, 64, "49k66478", 0.933f}, {21500, 223, 63, "49k66473", 0.949f}, {21750, 230, 62, "49k66473", 0.994f},
+    {120000, 166, 44, "27m83392", 0.997f}, {120250, 183, 50, "27m83392", 0.997f}, {120500, 209, 59, "27m83392", 0.999f},
+    {139000, 206, 58, "27m83397", 0.98f}, {139250, 207, 58, "27m83392", 0.999f}, {139500, 210, 58, "27m83392", 0.999f},
+    // Another car with nearly the same number after the same time, read clearly from its second read on.
+    {240000, 166, 44, "35k57482", 0.997f}, {240250, 183, 50, "35k57482", 0.997f}, {240500, 209, 59, "35k57482", 0.999f},
+    {259000, 206, 58, "35k57483", 0.93f}, {259250, 207, 58, "35k57483", 0.999f}, {259500, 210, 58, "35k57483", 0.999f},
+    // Unread for longer than the variant window, then a misread again: the vote goes on, so the
+    // later correction does not carry fewer votes than the row already has.
+    {360000, 166, 44, "88n81926", 0.9f}, {360250, 183, 50, "88n81926", 0.9f}, {360500, 209, 59, "88n81926", 0.9f},
+    {376000, 206, 58, "88n81926", 0.9f}, {376250, 207, 58, "88n81976", 0.999f}, {376500, 210, 58, "88n81976", 0.999f},
+    {376750, 210, 58, "88n81976", 0.999f}, {377000, 210, 58, "88n81976", 0.999f}, {377250, 210, 58, "88n81976", 0.999f},
+};
+
 // Reads of one car each. Tilted plate: no two reads agree. Then a pair of different reads and
-// nothing more, a first misread that is settled by the third read, and a single read.
+// nothing more, a first misread that is settled by the third read, and a single read (the last
+// entry is the empty road).
 const std::vector<Read> kUncertain = {
     {1000, 154, 45, "64w83376", 0.889f}, {1250, 147, 42, "64w83266", 0.847f}, {1500, 170, 43, "69w83316", 0.755f},
     {1750, 167, 48, "61w83476", 0.761f}, {2000, 182, 50, "69w83475", 0.741f},
     {60000, 150, 45, "35k57482", 0.9f}, {60300, 160, 47, "35k57432", 0.9f},
     {120000, 150, 45, "42n98026", 0.9f}, {120300, 160, 47, "42n98020", 0.9f}, {120600, 170, 49, "42n98026", 0.9f},
-    {180000, 150, 45, "88n81926", 0.99f},
+    {180000, 150, 45, "88n81926", 0.99f}, {183500, 90, 30, "", 0.0f},
 };
 
 struct Row { std::string passId, text; int direction, votes; bool uncertain; };   // what the backend ends up storing
@@ -279,7 +300,7 @@ private:
 std::vector<Row> replay(const std::vector<Read>& reads, int trackId, float sideStep = 0.0f) {
     ReplayRecognizer rec(reads, trackId, sideStep);
     PlateProcessorConfig pc;
-    pc.minConfidence = 0.65f; pc.passGapMs = 12000; pc.trackTtlMs = 12000;
+    pc.minConfidence = 0.65f; pc.passGapMs = 12000; pc.trackTtlMs = 61000;
     PlateProcessor processor(pc);
 
     DetectionWorker::Config cfg;
@@ -384,7 +405,15 @@ void checkMisreads() {
     rows = replay(kUncertain, -1);
     LPR_CHECK(rows.size() == 4);
     for (const Row& r : rows)
-        LPR_CHECK(r.uncertain == (r.text.substr(2, 1) == "w" || r.text.substr(0, 3) == "35k"));
+        LPR_CHECK(r.uncertain == (r.text != "42n98026"));
+
+    rows = replay(kStanding, -1);
+    LPR_CHECK(rows.size() == 6);
+    expectRow(rows, "49k66473", 1);
+    LPR_CHECK(std::count_if(rows.begin(), rows.end(), [](const Row& r) { return r.text == "27m83392"; }) == 2);
+    expectRow(rows, "35k57482", 1);
+    expectRow(rows, "35k57483", 0);
+    expectRow(rows, "88n81976", 1);
 
     rows = replay(kFirstReads, -1);
     LPR_CHECK(rows.size() == 3);

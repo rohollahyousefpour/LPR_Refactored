@@ -26,7 +26,7 @@ struct PlateResult {
     // accumulates reads; sent to the backend as `vote_count` so it keeps the text
     // of the highest-vote send for the pass (order-independent correction).
     int             votes = 0;
-    // The pass was read more than once and no two reads agree: the text is a guess. The backend
+    // No two reads of the pass agree, or it was read only once: the text is a guess. The backend
     // takes it over together with the text of the send with the most votes.
     bool            uncertain = false;
 };

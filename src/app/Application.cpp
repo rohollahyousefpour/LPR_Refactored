@@ -619,7 +619,9 @@ PlateProcessorConfig Application::readPlateConfig() {
     // trackTtlMs must outlive the gap for the same reason.
     pp.passGapMs           = std::max({ (long)sm.getLpr<int>("plate_pass_gap_ms").value_or(static_cast<int>(pp.passGapMs)),
                                         4L * readDirectionConfig().trackGapMs });
-    pp.trackTtlMs          = std::max(pp.trackTtlMs, pp.passGapMs);
+    // And as long as the same plate stays one pass: a vote that starts over would send its
+    // correction with fewer votes than the stored text has, and the backend would ignore it.
+    pp.trackTtlMs          = std::max({ pp.trackTtlMs, pp.passGapMs, readResendCooldownMs() + 1000 });
     pp.maxPlateCharDiffs   = sm.getLpr<int>("plate_max_char_diffs").value_or(pp.maxPlateCharDiffs);
     // «min_votes» drives the consensus gate: below this many reads a pass emits its best
     // single (largest/clearest) frame; from here on the weighted vote decides the text.
